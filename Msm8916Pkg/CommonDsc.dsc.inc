@@ -55,7 +55,14 @@
   #
   PcdLib|MdePkg/Library/DxePcdLib/DxePcdLib.inf
 
-  BaseMemoryLib|MdePkg/Library/BaseMemoryLibOptDxe/BaseMemoryLibOptDxe.inf
+  #
+  # The AArch64 assembly SetMem in BaseMemoryLibOptDxe uses STP q0,q0 for
+  # 64..96 byte fills.  The tail store lands on an 8-byte-aligned address
+  # when the buffer size is not a multiple of 16 (e.g. the 0x58-byte EHCI
+  # queue head), which raises an alignment fault on this CPU.  Use the
+  # portable C implementation until that routine is fixed.
+  #
+  BaseMemoryLib|MdePkg/Library/BaseMemoryLib/BaseMemoryLib.inf
 
   # ARM Architectural Libraries
   CacheMaintenanceLib|ArmPkg/Library/ArmCacheMaintenanceLib/ArmCacheMaintenanceLib.inf
