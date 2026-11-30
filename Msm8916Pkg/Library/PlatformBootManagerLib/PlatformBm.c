@@ -12,7 +12,7 @@
 
 #include <Guid/ConsoleInDevice.h>
 #include <Guid/EventGroup.h>
-#include <Guid/FileInfoGuid.h>
+#include <Guid/FileInfo.h>
 #include <Guid/SerialPortLibVendor.h>
 #include <Guid/TtyTerm.h>
 #include <IndustryStandard/Pci22.h>
