@@ -12,6 +12,7 @@
 
 #include <Guid/ConsoleInDevice.h>
 #include <Guid/EventGroup.h>
+#include <Guid/FileInfoGuid.h>
 #include <Guid/SerialPortLibVendor.h>
 #include <Guid/TtyTerm.h>
 #include <IndustryStandard/Pci22.h>
@@ -19,6 +20,7 @@
 #include <Library/CapsuleLib.h>
 #include <Library/DevicePathLib.h>
 #include <Library/HobLib.h>
+#include <Library/MemoryAllocationLib.h>
 #include <Library/PcdLib.h>
 #include <Library/PlatformKeypadLib.h>
 #include <Library/UefiBootManagerLib.h>
@@ -961,6 +963,102 @@ VOID HandleCapsules(VOID)
 #define VERSION_STRING_PREFIX L"Tianocore/EDK2 firmware version "
 
 /**
+  Print the node types in a device path and the HD signature type.  Windows
+  bootmgr needs an HD node to identify the boot partition; a superfloppy
+  FAT32 card (no MBR/GPT) mounts in UEFI but has no HD node, so this makes
+  that case obvious in the log.
+**/
+STATIC
+VOID
+PlatformLogDevicePathNodes (
+  IN EFI_DEVICE_PATH_PROTOCOL  *DevicePath
+  )
+{
+  EFI_DEVICE_PATH_PROTOCOL  *Node;
+  HARDDRIVE_DEVICE_PATH     *Hd;
+
+  for (Node = DevicePath; !IsDevicePathEnd(Node); Node = NextDevicePathNode(Node)) {
+    DEBUG((DEBUG_ERROR, "PlatformBm:   node type %u subtype %u len %u\n",
+           (UINT32)DevicePathType(Node),
+           (UINT32)DevicePathSubType(Node),
+           (UINT32)DevicePathNodeLength(Node)));
+
+    if ((DevicePathType(Node) == MEDIA_DEVICE_PATH) &&
+        (DevicePathSubType(Node) == MEDIA_HARDDRIVE_DP) &&
+        (DevicePathNodeLength(Node) >= sizeof(HARDDRIVE_DEVICE_PATH))) {
+      Hd = (HARDDRIVE_DEVICE_PATH *)Node;
+      DEBUG((DEBUG_ERROR,
+             "PlatformBm:   HD part %u sigtype %u start %lu size %lu\n",
+             Hd->PartitionNumber, (UINT32)Hd->SignatureType,
+             Hd->PartitionStart, Hd->PartitionSize));
+    }
+  }
+}
+
+/**
+  Report whether a file exists on a mounted volume.  This confirms that the
+  Windows boot files really are on the volume UEFI mounted, rather than on a
+  partition that FatPkg could not read.
+**/
+STATIC
+VOID
+PlatformLogFileOnVolume (
+  IN EFI_HANDLE  Handle,
+  IN CHAR16      *Path
+  )
+{
+  EFI_STATUS                       Status;
+  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *FileSystem;
+  EFI_FILE_PROTOCOL                *Root;
+  EFI_FILE_PROTOCOL                *File;
+  EFI_FILE_INFO                    *Info;
+  UINTN                            InfoSize;
+
+  FileSystem = NULL;
+  Root       = NULL;
+  File       = NULL;
+  Info       = NULL;
+  InfoSize   = 0;
+
+  Status = gBS->HandleProtocol(
+                  Handle,
+                  &gEfiSimpleFileSystemProtocolGuid,
+                  (VOID **)&FileSystem
+                  );
+  if (EFI_ERROR(Status)) {
+    return;
+  }
+
+  Status = FileSystem->OpenVolume(FileSystem, &Root);
+  if (EFI_ERROR(Status)) {
+    DEBUG((DEBUG_ERROR, "PlatformBm:   open volume for %s failed: %r\n",
+           Path, Status));
+    return;
+  }
+
+  Status = Root->Open(Root, &File, Path, EFI_FILE_MODE_READ, 0);
+  if (EFI_ERROR(Status)) {
+    DEBUG((DEBUG_ERROR, "PlatformBm:   %s not found: %r\n", Path, Status));
+  } else {
+    Status = File->GetInfo(File, &gEfiFileInfoGuid, &InfoSize, NULL);
+    if (Status == EFI_BUFFER_TOO_SMALL) {
+      Info = AllocatePool(InfoSize);
+      if (Info != NULL) {
+        Status = File->GetInfo(File, &gEfiFileInfoGuid, &InfoSize, Info);
+        if (!EFI_ERROR(Status)) {
+          DEBUG((DEBUG_ERROR, "PlatformBm:   %s size %lu\n",
+                 Path, Info->FileSize));
+        }
+        FreePool(Info);
+      }
+    }
+    File->Close(File);
+  }
+
+  Root->Close(Root);
+}
+
+/**
   Log every mounted file system.  When an SD card is present but its boot
   entry does not show up, this tells us whether the partition was found and
   whether FatPkg recognized the volume.
@@ -1009,6 +1107,14 @@ PlatformLogFileSystems (
     if (Text != NULL) {
       FreePool(Text);
     }
+
+    if (!EFI_ERROR(Status)) {
+      PlatformLogDevicePathNodes(DevicePath);
+    }
+
+    PlatformLogFileOnVolume(Handles[Index], L"\\EFI\\BOOT\\BOOTAA64.EFI");
+    PlatformLogFileOnVolume(Handles[Index], L"\\bootaa64.efi");
+    PlatformLogFileOnVolume(Handles[Index], L"\\EFI\\Microsoft\\Boot\\BCD");
   }
 
   FreePool(Handles);

@@ -1,6 +1,54 @@
 #include "MMCHS.h"
 #include <Library/DebugLib.h>
 
+STATIC UINT32 mReadTraceCount;
+
+/*
+ * Identify the filesystem in a partition.  FatPkg only mounts FAT12/16/32,
+ * so an exFAT or NTFS Windows card is visible as a BlockIo partition but
+ * never gets a SimpleFileSystem handle (and therefore no boot entry).
+ */
+STATIC VOID
+DumpFilesystemSignature (
+  IN BIO_INSTANCE  *Instance,
+  IN UINT64        Lba
+  )
+{
+  EFI_STATUS  Status;
+  UINTN       BlockSize = Instance->BlockMedia.BlockSize;
+  UINT8       *Sec;
+  CHAR8       Sig[9];
+
+  if (Lba > Instance->BlockMedia.LastBlock) {
+    return;
+  }
+
+  Sec = AllocatePool(BlockSize);
+  if (Sec == NULL) {
+    return;
+  }
+
+  Status = Instance->BlockIo.ReadBlocks(
+                          &Instance->BlockIo,
+                          Instance->BlockMedia.MediaId,
+                          Lba,
+                          BlockSize,
+                          Sec
+                          );
+  if (EFI_ERROR(Status)) {
+    DEBUG((DEBUG_ERROR, "MMCHS: fs signature read at %lu failed: %r\n",
+           Lba, Status));
+    FreePool(Sec);
+    return;
+  }
+
+  CopyMem(Sig, Sec + 3, 8);
+  Sig[8] = '\0';
+  DEBUG((DEBUG_ERROR, "MMCHS: volume at LBA %lu fs sig '%a' boot %02x%02x\n",
+         Lba, Sig, Sec[510], Sec[511]));
+  FreePool(Sec);
+}
+
 /*
  * Read the first two sectors and report what the partition driver will see.
  * This distinguishes "card not detected" from "GPT present but not parsed"
@@ -11,11 +59,16 @@ DumpPartitionTable (
   IN BIO_INSTANCE  *Instance
   )
 {
-  EFI_STATUS  Status;
-  UINTN       BlockSize = Instance->BlockMedia.BlockSize;
-  UINT8       *Buf;
-  UINT8       *Gpt;
-  UINT64      *Gpt64;
+  EFI_STATUS            Status;
+  UINTN                 BlockSize = Instance->BlockMedia.BlockSize;
+  UINT8                 *Buf;
+  UINT8                 *Gpt;
+  UINT64                *Gpt64;
+  EFI_PARTITION_ENTRY   *Entry;
+  UINT32                EntryCount;
+  UINT32                EntrySize;
+  UINT32                Index;
+  UINT64                EntryLba;
 
   Buf = AllocatePool(BlockSize * 2);
   if (Buf == NULL) {
@@ -41,6 +94,17 @@ DumpPartitionTable (
          (UINT32)(Buf[446 + 8] | (Buf[446 + 9] << 8) |
                   (Buf[446 + 10] << 16) | (Buf[446 + 11] << 24))));
 
+  if (Buf[446 + 4] == 0) {
+    DEBUG((DEBUG_ERROR,
+           "MMCHS: no MBR partition entry; volume is a superfloppy "
+           "(Windows bootmgr needs a real partition table)\n"));
+  } else if (Buf[446 + 4] != 0xEE) {
+    DumpFilesystemSignature(
+        Instance,
+        (UINT64)(Buf[446 + 8] | (Buf[446 + 9] << 8) |
+                 (Buf[446 + 10] << 16) | (Buf[446 + 11] << 24)));
+  }
+
   Gpt = Buf + BlockSize;
   if (CompareMem(Gpt, "EFI PART", 8) != 0) {
     DEBUG((DEBUG_ERROR, "MMCHS: no GPT signature at LBA 1\n"));
@@ -48,14 +112,60 @@ DumpPartitionTable (
     return;
   }
 
-  Gpt64 = (UINT64 *)(Gpt + 0x18);
+  Gpt64     = (UINT64 *)(Gpt + 0x18);
+  EntryLba  = Gpt64[6];
+  EntryCount = *(UINT32 *)(Gpt + 0x50);
+  EntrySize  = *(UINT32 *)(Gpt + 0x54);
   DEBUG((DEBUG_ERROR,
          "MMCHS: GPT rev %08x size %u myLBA %lu altLBA %lu first %lu last %lu entriesLBA %lu count %u entrySize %u\n",
          *(UINT32 *)(Gpt + 0x08),
          *(UINT32 *)(Gpt + 0x0C),
-         Gpt64[0], Gpt64[1], Gpt64[2], Gpt64[3], Gpt64[6],
-         *(UINT32 *)(Gpt + 0x50),
-         *(UINT32 *)(Gpt + 0x54)));
+         Gpt64[0], Gpt64[1], Gpt64[2], Gpt64[3], EntryLba,
+         EntryCount, EntrySize));
+
+  /*
+   * Print the first few entries.  A Windows install USB normally has one
+   * FAT32 basic-data partition; an exFAT/NTFS card shows the same type GUID
+   * here but FatPkg will not mount it, so the type and size are the useful
+   * bits when the card does not appear in the boot menu.
+   */
+  if ((EntrySize >= sizeof(EFI_PARTITION_ENTRY)) &&
+      (EntryCount > 0) && (EntryLba <= Instance->BlockMedia.LastBlock)) {
+    UINT32 MaxEntries = 4;
+    UINTN  ReadSize;
+    if (EntryCount < MaxEntries) {
+      MaxEntries = EntryCount;
+    }
+    ReadSize = EntrySize * MaxEntries;
+    ReadSize = (ReadSize + BlockSize - 1) / BlockSize * BlockSize;
+    Entry = AllocatePool(ReadSize);
+    if (Entry != NULL) {
+      Status = Instance->BlockIo.ReadBlocks(
+                              &Instance->BlockIo,
+                              Instance->BlockMedia.MediaId,
+                              EntryLba,
+                              ReadSize,
+                              Entry
+                              );
+      if (!EFI_ERROR(Status)) {
+        for (Index = 0; Index < MaxEntries; Index++) {
+          EFI_PARTITION_ENTRY *E =
+              (EFI_PARTITION_ENTRY *)((UINT8 *)Entry + Index * EntrySize);
+          if (IsZeroGuid(&E->PartitionTypeGUID)) {
+            continue;
+          }
+          DEBUG((DEBUG_ERROR,
+                 "MMCHS: GPT part %u type %g start %lu end %lu name %s\n",
+                 Index + 1, &E->PartitionTypeGUID,
+                 E->StartingLBA, E->EndingLBA, E->PartitionName));
+          DumpFilesystemSignature(Instance, E->StartingLBA);
+        }
+      } else {
+        DEBUG((DEBUG_ERROR, "MMCHS: GPT entry read failed: %r\n", Status));
+      }
+      FreePool(Entry);
+    }
+  }
   FreePool(Buf);
 }
 
@@ -327,6 +437,20 @@ MMCHSReadBlocks(
   OldTpl = gBS->RaiseTPL(TPL_NOTIFY);
   RC     = mmc_read(Instance, (UINT64)Lba * BlockSize, Buffer, BufferSize);
   gBS->RestoreTPL(OldTpl);
+
+  /*
+   * Trace SD (slot 2) reads so a Windows bootmgr failure can be correlated
+   * with the exact LBA where its FAT/BCD access stops.  The cap keeps a
+   * multi-hundred-megabyte WIM read from flooding the serial log.
+   */
+  if ((Instance->DevicePath.Mmc.Guid.Data4[7] == 2) &&
+      (mReadTraceCount < 400)) {
+    mReadTraceCount++;
+    DEBUG((DEBUG_ERROR,
+           "MMCHS: sd read lba %lu blocks %u -> %r\n",
+           (UINT64)Lba, (UINT32)(BufferSize / BlockSize),
+           RC == 0 ? EFI_SUCCESS : EFI_DEVICE_ERROR));
+  }
 
   if (RC == 0)
     return EFI_SUCCESS;
