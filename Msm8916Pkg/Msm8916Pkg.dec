@@ -98,6 +98,8 @@
   gQcomTokenSpaceGuid.PcdMuicI2cSdaGpio|0xFFFFFFFF|UINT32|0x00000314
   gQcomTokenSpaceGuid.PcdMuicI2cSclGpio|0xFFFFFFFF|UINT32|0x00000315
   gQcomTokenSpaceGuid.PcdMuicI2cAddress|0x25|UINT8|0x00000316
+  gQcomTokenSpaceGuid.PcdUsbEhciChipIdeaQuirk|FALSE|BOOLEAN|0x00000317
+  gQcomTokenSpaceGuid.PcdUsbEhciVendorBase|0|UINT32|0x00000318
   gQcomTokenSpaceGuid.PcdGpioTlmmIntrTargetBit|0|UINT64|0x0000010f
   gQcomTokenSpaceGuid.PcdGpioTlmmIntrTargetKpssValue|0|UINT64|0x00000110
   gQcomTokenSpaceGuid.PcdGpioTlmmIntrRawStatusBit|0|UINT64|0x00000111

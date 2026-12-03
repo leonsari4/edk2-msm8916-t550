@@ -343,6 +343,15 @@ mmc_read(BIO_INSTANCE *Instance, UINT64 data_addr, UINT32 *out, UINT32 data_len)
 
   block_size = Instance->BlockMedia.BlockSize;
 
+  /*
+   * The SD slot on this board rejects CMD18 multi-block reads with an
+   * auto-CMD12 error, while CMD17 single-block reads work.  Use one block
+   * per transfer for slot 2; eMMC (slot 1) keeps the fast path.
+   */
+  if (Instance->DevicePath.Mmc.Guid.Data4[7] == 2) {
+    read_size = block_size;
+  }
+
   ASSERT(!(data_addr % block_size));
   ASSERT(!(data_len % block_size));
 

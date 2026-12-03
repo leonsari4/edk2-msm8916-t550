@@ -803,6 +803,14 @@ ResetAndConfigure (
   MmioOr32(USB_GENCONFIG_2, GENCONFIG_2_SESS_VLD_CTRL_EN);
   MmioOr32(mOp + OP_USBCMD, USBCMD_SESS_VLD_CTRL);
 
+  /*
+   * ULPI FUNC_CTRL powers up with the device-side 1.5k D+ pull-up
+   * (TermSelect).  A host must clear it and leave only the 15k pull-downs,
+   * otherwise the PHY never looks like a host port.
+   */
+  UlpiWrite(ULPI_FUNC_CTRL_CLR, ULPI_FUNC_TERMSELECT);
+  UlpiWrite(ULPI_FUNC_CTRL_SET, ULPI_FUNC_SUSPENDM);
+
   STEP("host mode");
   /* Same bus setup as lk2nd: AHB burst off, HPROT mode */
   MmioWrite32(USB_SBUSCFG, 0);
@@ -883,6 +891,8 @@ EhciChipIdeaInit (
   UlpiWrite(ULPI_OTG_CTRL_SET, ULPI_OTG_DP_PULLDOWN | ULPI_OTG_DM_PULLDOWN);
   MmioOr32(USB_GENCONFIG_2, GENCONFIG_2_SESS_VLD_CTRL_EN);
   MmioOr32(mOp + OP_USBCMD, USBCMD_SESS_VLD_CTRL);
+  UlpiWrite(ULPI_FUNC_CTRL_CLR, ULPI_FUNC_TERMSELECT);
+  UlpiWrite(ULPI_FUNC_CTRL_SET, ULPI_FUNC_SUSPENDM);
 
   return EFI_SUCCESS;
 }

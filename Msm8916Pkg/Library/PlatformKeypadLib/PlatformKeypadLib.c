@@ -109,6 +109,7 @@ typedef struct {
   UINTN                              PressStart[KEY_INDEX_COUNT];
   UINTN                              PollCount;
   BOOLEAN                            GpioConfigured;
+  BOOLEAN                            Polling;
 } PLATFORM_KEYPAD_DEV;
 
 EFI_STATUS EFIAPI PlatformKeypadStartPoll(VOID);
@@ -277,12 +278,18 @@ PollButtons (
   IN PLATFORM_KEYPAD_DEV *Dev
   )
 {
+  if (Dev->Polling) {
+    return;
+  }
+  Dev->Polling = TRUE;
+
   if (Dev->Gpio == NULL) {
     gBS->LocateProtocol(&gQcomGpioTlmmProtocolGuid, NULL, (VOID **)&Dev->Gpio);
   }
 
   ConfigureButtons(Dev);
   if (Dev->Gpio == NULL) {
+    Dev->Polling = FALSE;
     return;
   }
 
@@ -298,6 +305,7 @@ PollButtons (
                    SCAN_ESC, CHAR_NULL);
 
   Dev->PollCount++;
+  Dev->Polling = FALSE;
 }
 
 STATIC
@@ -378,9 +386,15 @@ PollPmicButtons (
   UINT8 RtSts;
   UINT8 Latched;
 
+  if (Dev->Polling) {
+    return;
+  }
+  Dev->Polling = TRUE;
+
   if (!Dev->PmicKeysEnabled) {
     ConfigurePmicKeys(Dev);
     if (!Dev->PmicKeysEnabled) {
+      Dev->Polling = FALSE;
       return;
     }
   }
@@ -407,6 +421,7 @@ PollPmicButtons (
                    CHAR_CARRIAGE_RETURN, SCAN_ESC, CHAR_NULL);
   PollKeyLongPress(Dev, KEY_INDEX_VOL_DOWN, (RtSts & PON_RESIN_ON) != 0,
                    SCAN_DOWN, CHAR_NULL, SCAN_UP, CHAR_NULL);
+  Dev->Polling = FALSE;
 }
 
 STATIC
@@ -537,9 +552,24 @@ PlatformKeypadReadKeyStrokeEx (
   }
 
   OldTpl = gBS->RaiseTPL(TPL_NOTIFY);
+  if (mReadKeyLogCount <= 3) {
+    DEBUG((DEBUG_ERROR, "PlatformKeypad: ReadKeyStrokeEx raise done\n"));
+    DEBUG((DEBUG_ERROR, "PlatformKeypad: ReadKeyStrokeEx poll enter\n"));
+  }
   PollButtons(Dev);
+  if (mReadKeyLogCount <= 3) {
+    DEBUG((DEBUG_ERROR, "PlatformKeypad: ReadKeyStrokeEx poll done\n"));
+  }
   Status = PopKey(Dev, KeyData);
+  if (mReadKeyLogCount <= 3) {
+    DEBUG((DEBUG_ERROR, "PlatformKeypad: ReadKeyStrokeEx pop done %r\n",
+           Status));
+    DEBUG((DEBUG_ERROR, "PlatformKeypad: ReadKeyStrokeEx restore enter\n"));
+  }
   gBS->RestoreTPL(OldTpl);
+  if (mReadKeyLogCount <= 3) {
+    DEBUG((DEBUG_ERROR, "PlatformKeypad: ReadKeyStrokeEx restore done\n"));
+  }
 
   if (!EFI_ERROR(Status)) {
     DEBUG((DEBUG_ERROR,

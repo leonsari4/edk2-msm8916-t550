@@ -38,12 +38,10 @@
 #define MXT_GEN_MESSAGE_T5       5
 #define MXT_GEN_COMMAND_T6       6
 #define MXT_TOUCH_MULTI_T9       9
+#define MXT_TOUCH_KEYARRAY_T15   15
 
 #define MXT_CMD_RESET            0x01
 #define MXT_RESET_TIME_MS        200
-
-#define TOUCH_POLL_PERIOD_100NS  (20 * 10000)
-#define TOUCH_FORCED_POLL_TICKS  5
 
 #define TOUCH_DEV_SIGNATURE SIGNATURE_32('M', 'X', 'T', 'C')
 
@@ -76,11 +74,14 @@ typedef struct {
   MXT_OBJECT                   *Objects;
   UINT8                         ObjectNum;
   UINT16                        T5Start;
+  UINT8                         T5Size;
   UINT8                         T9MinId;
   UINT8                         T9MaxId;
+  UINT8                         T15MinId;
+  UINT8                         T15MaxId;
 
-  EFI_EVENT                     PollEvent;
-  UINTN                         TickCount;
+  UINTN                         PollCount;
+  UINTN                         PollCalls;
 
   EFI_ABSOLUTE_POINTER_STATE    State;
   BOOLEAN                       StateChanged;
@@ -221,6 +222,25 @@ MxtGetObject (
   return NULL;
 }
 
+STATIC UINT8
+MxtReportIdBase (
+  IN TOUCH_DEV  *Dev,
+  IN MXT_OBJECT *Target
+  )
+{
+  UINTN i;
+  UINT8 Rid = 1;
+
+  for (i = 0; i < Dev->ObjectNum; i++) {
+    if (&Dev->Objects[i] == Target) {
+      return Rid;
+    }
+    Rid += (UINT8)(Dev->Objects[i].NumReportIds *
+                   (Dev->Objects[i].Instances + 1));
+  }
+  return 0;
+}
+
 STATIC VOID
 TransformCoordinates (
   IN OUT UINT64  *X,
@@ -250,13 +270,22 @@ TransformCoordinates (
   }
 }
 
+STATIC UINTN mTouchReportLogs = 0;
+
+/*
+ * Read one T5 message.  This is deliberately called on demand (GetState /
+ * WaitForInput), not from a periodic timer: the bit-banged I2C transfer can
+ * block for milliseconds, and a timer notification at TPL_NOTIFY starves
+ * the keypad and BDS timers at TPL_CALLBACK.
+ */
 STATIC VOID
 MxtPoll (
   IN TOUCH_DEV  *Dev
   )
 {
   EFI_STATUS Status;
-  UINT8      Msg[8];
+  UINT8      Msg[16];
+  UINTN      Count;
   UINT8      ReportId;
   BOOLEAN    Touching = FALSE;
   UINT64     X = Dev->State.CurrentX;
@@ -266,12 +295,34 @@ MxtPoll (
     return;
   }
 
-  Status = MxtReadReg(Dev, Dev->T5Start, 8, Msg);
+  Count = Dev->T5Size;
+  if (Count < 8) {
+    Count = 8;
+  }
+  if (Count > sizeof(Msg)) {
+    Count = sizeof(Msg);
+  }
+
+  Status = MxtReadReg(Dev, Dev->T5Start, Count, Msg);
   if (EFI_ERROR(Status)) {
+    if (Dev->PollCount < 3) {
+      DEBUG((EFI_D_ERROR, "maXTouch: T5 read failed: %r (poll %u)\n",
+             Status, (UINT32)Dev->PollCount));
+    }
+    Dev->PollCount++;
     return;
   }
 
   ReportId = Msg[0];
+  if (Dev->PollCount < 3) {
+    DEBUG((EFI_D_ERROR,
+           "maXTouch: T5 msg %02x %02x %02x %02x %02x %02x %02x %02x "
+           "report %u\n",
+           Msg[0], Msg[1], Msg[2], Msg[3], Msg[4], Msg[5], Msg[6], Msg[7],
+           ReportId));
+  }
+  Dev->PollCount++;
+
   if (ReportId == 0) {
     return;
   }
@@ -280,8 +331,22 @@ MxtPoll (
     UINT8 StatusByte = Msg[1];
     X = (UINT64)(Msg[2] | (Msg[3] << 8));
     Y = (UINT64)(Msg[4] | (Msg[5] << 8));
-    Touching = (StatusByte != 0);
+    Touching = (StatusByte & 0x01) != 0;
     TransformCoordinates(&X, &Y);
+    if (mTouchReportLogs++ < 20) {
+      DEBUG((EFI_D_ERROR,
+             "maXTouch: T9 report %u status %02x raw %u,%u -> %u,%u\n",
+             ReportId, StatusByte,
+             (UINT32)(Msg[2] | (Msg[3] << 8)),
+             (UINT32)(Msg[4] | (Msg[5] << 8)),
+             (UINT32)X, (UINT32)Y));
+    }
+  } else if (Dev->T15MinId != 0 && ReportId >= Dev->T15MinId &&
+             ReportId <= Dev->T15MaxId) {
+    if (mTouchReportLogs++ < 20) {
+      DEBUG((EFI_D_ERROR, "maXTouch: T15 report %u status %02x %02x\n",
+             ReportId, Msg[1], Msg[2]));
+    }
   }
 
   if (Touching != ((Dev->State.ActiveButtons & EFI_ABSP_TouchActive) != 0) ||
@@ -295,30 +360,26 @@ MxtPoll (
 }
 
 STATIC VOID
-EFIAPI
-TouchPollNotify (
-  IN EFI_EVENT  Event,
-  IN VOID       *Context
+MxtPollIfPending (
+  IN TOUCH_DEV  *Dev
   )
 {
-  TOUCH_DEV *Dev     = Context;
-  BOOLEAN   Pending  = FALSE;
+  /*
+   * The controller asserts INT while a T5 message is queued.  Reading the
+   * GPIO is cheap, so only run the bit-banged I2C transfer when there is
+   * something to fetch.  A slow forced poll covers boards where INT is not
+   * wired the way we expect.
+   */
+  if ((Dev->IntGpio != GPIO_NONE) &&
+      (gGpioTlmm->Get(Dev->IntGpio) != 0)) {
+    if ((Dev->PollCalls % 10) != 0) {
+      Dev->PollCalls++;
+      return;
+    }
+  }
 
-  Dev->TickCount++;
-
-  if (Dev->IntGpio == GPIO_NONE || gGpioTlmm->Get(Dev->IntGpio) == 0) {
-    Pending = TRUE;
-  }
-  if (Dev->State.ActiveButtons & EFI_ABSP_TouchActive) {
-    Pending = TRUE;
-  }
-  if (Dev->TickCount % TOUCH_FORCED_POLL_TICKS == 0) {
-    Pending = TRUE;
-  }
-
-  if (Pending) {
-    MxtPoll(Dev);
-  }
+  Dev->PollCalls++;
+  MxtPoll(Dev);
 }
 
 STATIC EFI_STATUS
@@ -354,6 +415,8 @@ TouchGetState (
     return EFI_INVALID_PARAMETER;
   }
 
+  MxtPollIfPending(Dev);
+
   OldTpl = gBS->RaiseTPL(TPL_NOTIFY);
   if (Dev->StateChanged) {
     CopyMem(State, &Dev->State, sizeof(*State));
@@ -373,6 +436,8 @@ TouchWaitForInput (
   )
 {
   TOUCH_DEV *Dev = Context;
+
+  MxtPollIfPending(Dev);
 
   if (Dev->StateChanged) {
     gBS->SignalEvent(Event);
@@ -561,23 +626,43 @@ AtmelMaXTouchDxeInitialize (
     Dev->Objects[i].NumReportIds  = P[5];
   }
 
+  for (i = 0; i < Dev->ObjectNum; i++) {
+    DEBUG((EFI_D_ERROR,
+           "maXTouch: obj %02u T%u start=%u size=%u inst=%u rids=%u\n",
+           (UINT32)i, Dev->Objects[i].Type,
+           Dev->Objects[i].StartAddress,
+           (UINT32)Dev->Objects[i].Size + 1,
+           (UINT32)Dev->Objects[i].Instances + 1,
+           Dev->Objects[i].NumReportIds));
+  }
+
   Obj = MxtGetObject(Dev, MXT_GEN_MESSAGE_T5);
   if (Obj != NULL) {
     Dev->T5Start = Obj->StartAddress;
+    /* The object table stores size-1; the last byte is the CRC. */
+    Dev->T5Size  = (UINT8)(Obj->Size + 1);
+    DEBUG((EFI_D_ERROR, "maXTouch: T5 start=%u size=%u\n",
+           Dev->T5Start, Dev->T5Size));
   }
 
   Obj = MxtGetObject(Dev, MXT_TOUCH_MULTI_T9);
   if (Obj != NULL) {
-    Rid = 1;
-    for (i = 0; i < Dev->ObjectNum; i++) {
-      if (&Dev->Objects[i] == Obj) {
-        Dev->T9MinId = Rid;
-        Dev->T9MaxId = Rid + Obj->NumReportIds - 1;
-        break;
-      }
-      Rid += Dev->Objects[i].NumReportIds;
-    }
-    DEBUG((EFI_D_ERROR, "maXTouch: T9 report ids %u..%u\n", Dev->T9MinId, Dev->T9MaxId));
+    Rid = MxtReportIdBase(Dev, Obj);
+    Dev->T9MinId = Rid;
+    Dev->T9MaxId = (UINT8)(Rid +
+                           Obj->NumReportIds * (Obj->Instances + 1) - 1);
+    DEBUG((EFI_D_ERROR, "maXTouch: T9 report ids %u..%u size %u\n",
+           Dev->T9MinId, Dev->T9MaxId, (UINT32)Obj->Size + 1));
+  }
+
+  Obj = MxtGetObject(Dev, MXT_TOUCH_KEYARRAY_T15);
+  if (Obj != NULL) {
+    Rid = MxtReportIdBase(Dev, Obj);
+    Dev->T15MinId = Rid;
+    Dev->T15MaxId = (UINT8)(Rid +
+                            Obj->NumReportIds * (Obj->Instances + 1) - 1);
+    DEBUG((EFI_D_ERROR, "maXTouch: T15 report ids %u..%u size %u\n",
+           Dev->T15MinId, Dev->T15MaxId, (UINT32)Obj->Size + 1));
   }
 
   Obj = MxtGetObject(Dev, MXT_GEN_COMMAND_T6);
@@ -607,31 +692,17 @@ AtmelMaXTouchDxeInitialize (
     goto Fail;
   }
 
-  Status = gBS->CreateEvent(
-      EVT_TIMER | EVT_NOTIFY_SIGNAL, TPL_NOTIFY, TouchPollNotify, Dev,
-      &Dev->PollEvent);
-  if (EFI_ERROR(Status)) {
-    goto FailWaitEvent;
-  }
-
-  Status = gBS->SetTimer(Dev->PollEvent, TimerPeriodic, TOUCH_POLL_PERIOD_100NS);
-  if (EFI_ERROR(Status)) {
-    goto FailPollEvent;
-  }
-
   Status = gBS->InstallMultipleProtocolInterfaces(
       &Dev->Handle,
       &gEfiAbsolutePointerProtocolGuid, &Dev->AbsPointer,
       &gEfiDevicePathProtocolGuid, &Dev->DevicePath,
       NULL);
   if (EFI_ERROR(Status)) {
-    goto FailPollEvent;
+    goto FailWaitEvent;
   }
 
   return EFI_SUCCESS;
 
-FailPollEvent:
-  gBS->CloseEvent(Dev->PollEvent);
 FailWaitEvent:
   gBS->CloseEvent(Dev->AbsPointer.WaitForInput);
 Fail:

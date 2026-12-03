@@ -50,6 +50,10 @@
   gQcomTokenSpaceGuid.PcdMuicI2cSclGpio|3
   gQcomTokenSpaceGuid.PcdMuicI2cAddress|0x25
 
+  # ChipIdea vendor block in front of the EHCI register file
+  gQcomTokenSpaceGuid.PcdUsbEhciChipIdeaQuirk|TRUE
+  gQcomTokenSpaceGuid.PcdUsbEhciVendorBase|0x078D9000
+
   # SmBios Information
   gMsm8916PkgTokenSpaceGuid.PcdDeviceVendor|"Samsung"
   gMsm8916PkgTokenSpaceGuid.PcdDeviceProduct|"Galaxy Tab A 9.7 2015"
