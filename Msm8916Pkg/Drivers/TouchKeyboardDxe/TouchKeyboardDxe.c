@@ -36,7 +36,13 @@
 #include <Protocol/GraphicsOutput.h>
 #include <Protocol/SimpleTextInEx.h>
 
+//
+// The header defines a global font table; FrameBufferSerialPortLib (linked
+// in through DebugLib) defines the same symbol.  Rename this module's copy.
+//
+#define font5x12  mTouchKbdFont5x12
 #include <Resources/font5x12.h>
+#undef font5x12
 
 #define KBD_ROWS              5
 #define KBD_UNITS_PER_ROW     15
@@ -264,7 +270,7 @@ DrawGlyph (
     Code = '?';
   }
 
-  Glyph = &font5x12[(Code - 32) * 2];
+  Glyph = &mTouchKbdFont5x12[(Code - 32) * 2];
   for (Row = 0; Row < FONT_HEIGHT; Row++) {
     Bits = (Row < FONT_HEIGHT / 2) ? (Glyph[0] >> (Row * FONT_WIDTH))
                                    : (Glyph[1] >> ((Row - FONT_HEIGHT / 2) * FONT_WIDTH));
