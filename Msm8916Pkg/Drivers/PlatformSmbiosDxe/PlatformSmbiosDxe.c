@@ -606,7 +606,7 @@ STATIC CONST ARM_TYPE16 mArmDefaultType16 = {
     MemoryArrayLocationSystemBoard, //on motherboard
     MemoryArrayUseSystemMemory,     //system RAM
     MemoryErrorCorrectionNone,      //Juno doesn't have ECC RAM
-    0x800000, //8GB
+    0x180000, //1.5 GiB (in KiB), SM-T550
     0xFFFE,   //No error information structure
     0x1,      //soldered memory
   },
@@ -625,7 +625,7 @@ STATIC CONST ARM_TYPE17 mArmDefaultType17 = {
     0xFFFE,               //no errors
     64, //single DIMM, no ECC is 64bits (for ecc this would be 72)
     64, //data width of this device (64-bits)
-    0x2000, //8GB
+    0x600,  //1536 MiB, SM-T550
     0x0B,   //row of chips
     0,      //not part of a set
     1,      //right side of board
@@ -739,7 +739,8 @@ InstallMemoryStructure (
   CopyMem( &MemoryDescriptor, &mArmDefaultType19, sizeof(ARM_TYPE19));
 
   MemoryDescriptor.Base.ExtendedStartingAddress = StartingAddress;
-  MemoryDescriptor.Base.ExtendedEndingAddress = StartingAddress+RegionLength;
+  // The ending address is inclusive.
+  MemoryDescriptor.Base.ExtendedEndingAddress = StartingAddress + RegionLength - 1;
   SmbiosHandle = MemoryDescriptor.Base.Hdr.Handle;
 
   Status = Smbios->Add (

@@ -57,17 +57,46 @@ typedef struct {
 #define UNCACHED_UNBUFFERED ARM_MEMORY_REGION_ATTRIBUTE_UNCACHED_UNBUFFERED
 #define UNCACHED_UNBUFFERED_XN ARM_MEMORY_REGION_ATTRIBUTE_UNCACHED_UNBUFFERED
 
+/*
+ * Samsung Galaxy Tab A 9.7 (SM-T550, gt510wifi), APQ8016, 1.5 GiB DDR at
+ * 0x80000000 - 0xDFFFFFFF.
+ *
+ * Reserved regions follow mainline msm8916.dtsi plus the Samsung additions in
+ * msm8916-samsung-gt5-common.dtsi:
+ *   0x85500000 +0x00B00000  Samsung TZ apps (no-map)
+ *   0x86000000 +0x00300000  TZ apps          (no-map)
+ *   0x86300000 +0x00100000  SMEM             (no-map)
+ *   0x86400000 +0x00100000  hypervisor       (no-map)
+ *   0x86500000 +0x00180000  TZ               (no-map)
+ *   0x86680000 +0x00080000  reserved         (no-map)
+ *   0x86700000 +0x000E0000  rmtfs            (no-map)
+ *   0x867E0000 +0x00020000  rfsa             (no-map)
+ *   0x86800000 +0x05400000  mpss             (no-map, gt5 size)
+ *   0x8BC00000 +0x01700000  wcnss/venus/mba PIL pool (kept reserved)
+ *
+ * Every region secure firmware may protect is mapped as device memory so the
+ * CPU can never speculatively fetch from it (an XPU violation resets the
+ * SoC), and is reported to the OS as EfiReservedMemoryType.
+ *
+ * The peripheral window is MMIO only: it gets a resource descriptor but no
+ * memory allocation HOB, so it is not reported in the UEFI memory map.
+ * Drivers that need a register page at runtime (e.g. PS_HOLD for
+ * ResetSystem) mark that page EFI_MEMORY_RUNTIME themselves.
+ *
+ * Regions must be listed in ascending order and must not overlap.
+ */
 static ARM_MEMORY_REGION_DESCRIPTOR_EX gDeviceMemoryDescriptorEx[] = {
     /* Name               Address     Length      HobOption        ResourceAttribute    ArmAttributes
                                                           ResourceType          MemoryType */
 
-    /* DDR Regions */
-    {"Peripherals",       0x00000000, 0x80000000, AddMem, MEM_RES, UNCACHEABLE,  RtCode, NS_DEVICE}, // todo?
+    /* Peripherals (MMIO) */
+    {"Peripherals",       0x00000000, 0x80000000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
 
+    /* DDR Regions */
     {"RAM Partition",     0x80000000, 0x00080000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
     {"UEFI FD",           0x80080000, 0x00200000, AddMem, SYS_MEM, SYS_MEM_CAP, BsCode, WRITE_BACK},
     {"RAM Partition",     0x80280000, 0x00080000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
-    {"MPPark Code",       0x80300000, 0x00040000, AddMem, MEM_RES, UNCACHEABLE, RtCode, UNCACHED_UNBUFFERED},
+    {"MPPark Code",       0x80300000, 0x00040000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, UNCACHED_UNBUFFERED},
     {"HLOS 2",            0x80340000, 0x00040000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, UNCACHED_UNBUFFERED},
     {"FBPT Payload",      0x80380000, 0x00001000, AddMem, SYS_MEM, SYS_MEM_CAP, RtData, UNCACHED_UNBUFFERED},
     {"DBG2",              0x80381000, 0x00004000, AddMem, SYS_MEM, SYS_MEM_CAP, LdData, UNCACHED_UNBUFFERED},
@@ -78,15 +107,26 @@ static ARM_MEMORY_REGION_DESCRIPTOR_EX gDeviceMemoryDescriptorEx[] = {
     {"RAM Partition",     0x80400000, 0x00840000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
     {"CPU Vectors",       0x80C40000, 0x00010000, AddMem, SYS_MEM, SYS_MEM_CAP, BsCode, WRITE_BACK},
     {"Reser. Cached 0",   0x80C50000, 0x000B0000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK},
-    {"RAM Partition",     0x80D00000, 0x05300000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
+    {"RAM Partition",     0x80D00000, 0x04800000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
+
+    /* Secure world / modem carve-outs */
+    {"Samsung TZ Apps",   0x85500000, 0x00B00000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, NS_DEVICE},
     {"TZ Apps",           0x86000000, 0x00300000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, NS_DEVICE},
     {"SMEM",              0x86300000, 0x00100000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED},
-    {"TZ/HYP",            0x86400000, 0x00280000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, NS_DEVICE},
-    {"HLOS 5",            0x86680000, 0x00080000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK},
-    {"MPSS/EFS/DHMS/PIL", 0x86700000, 0x06C00000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, NS_DEVICE},
+    {"Hypervisor",        0x86400000, 0x00100000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, NS_DEVICE},
+    {"TZ",                0x86500000, 0x00180000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, NS_DEVICE},
+    {"Reserved",          0x86680000, 0x00080000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, NS_DEVICE},
+    {"RMTFS",             0x86700000, 0x000E0000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, NS_DEVICE},
+    {"RFSA",              0x867E0000, 0x00020000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, NS_DEVICE},
+    {"MPSS",              0x86800000, 0x05400000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, NS_DEVICE},
+    {"PIL (WCNSS/Venus)", 0x8BC00000, 0x01700000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, NS_DEVICE},
+
     {"RAM Partition",     0x8D300000, 0x00D00000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
-    {"Display Reserved",  0x8e000000, 0x00800000, AddMem, MEM_RES, WRITE_THROUGH,MaxMem, WRITE_THROUGH},
-    {"RAM Partition",     0x8e800000, 0x51800000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
+
+    /* Boot framebuffer (PcdMipiFrameBufferAddress, 768x1024x4 fits in 8 MiB) */
+    {"Display Reserved",  0x8E000000, 0x00800000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, WRITE_THROUGH_XN},
+
+    {"RAM Partition",     0x8E800000, 0x51800000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
 
     /* Terminator for MMU */
     {"Terminator", 0, 0, 0, 0, 0, 0, 0}};

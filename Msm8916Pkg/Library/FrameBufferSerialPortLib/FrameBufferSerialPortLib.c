@@ -12,7 +12,9 @@
 
 #include "FrameBufferSerialPortLib.h"
 
-FBCON_POSITION m_Position;
+#define mFbConShared \
+  ((volatile FBCON_SHARED_STATE *)(UINTN)FBCON_SHARED_STATE_ADDR)
+#define m_Position (*(FBCON_POSITION *)&mFbConShared->Position)
 FBCON_POSITION m_MaxPosition;
 FBCON_COLOR    m_Color;
 BOOLEAN        m_Initialized = FALSE;
@@ -82,13 +84,19 @@ void ResetFb(void)
 
 void FbConReset(void)
 {
-  // Reset position.
-  m_Position.x = 0;
-  m_Position.y = 0;
-
   // Calc max position.
   m_MaxPosition.x = gWidth / (FONT_WIDTH + 1);
   m_MaxPosition.y = (gHeight - 1) / FONT_HEIGHT;
+
+  // Continue where the previous module stopped; reset only on first use
+  // or if the shared state is not sane.
+  if ((mFbConShared->Magic != FBCON_SHARED_MAGIC) ||
+      (m_Position.x < 0) || (m_Position.x >= m_MaxPosition.x) ||
+      (m_Position.y < 0) || (m_Position.y >= m_MaxPosition.y)) {
+    m_Position.x = 0;
+    m_Position.y = 0;
+    mFbConShared->Magic = FBCON_SHARED_MAGIC;
+  }
 
   // Reset color.
   m_Color.Foreground = FB_BGRA8888_WHITE;
@@ -98,14 +106,18 @@ void FbConReset(void)
 void FbConPutCharWithFactor(char c, int type, unsigned scale_factor)
 {
   char *Pixels;
+  // Read the interrupt state before any jump: the '\n' path goes straight
+  // to "newline", which restores it.
+  BOOLEAN intstate;
 
   if (!m_Initialized)
     return;
 
-paint:
+  intstate = ArmGetInterruptState();
+  ArmDisableInterrupts();
 
   if ((unsigned char)c > 127)
-    return;
+    goto done;
 
   if ((unsigned char)c < 32) {
     if (c == '\n') {
@@ -113,20 +125,17 @@ paint:
     }
     else if (c == '\r') {
       m_Position.x = 0;
-      return;
+      goto done;
     }
     else {
-      return;
+      goto done;
     }
   }
 
   // Save some space
   if (m_Position.x == 0 && (unsigned char)c == ' ' &&
       type != FBCON_SUBTITLE_MSG && type != FBCON_TITLE_MSG)
-    return;
-
-  BOOLEAN intstate = ArmGetInterruptState();
-  ArmDisableInterrupts();
+    goto done;
 
   Pixels = (void *)gFrameBufferMemRegion;
   Pixels += m_Position.y * ((gBpp / 8) * FONT_HEIGHT * gWidth);
@@ -140,31 +149,28 @@ paint:
   if (m_Position.x >= (int)(m_MaxPosition.x / scale_factor))
     goto newline;
 
-  if (intstate)
-    ArmEnableInterrupts();
-  return;
+  goto done;
 
 newline:
   MicroSecondDelay( delay );
   m_Position.y += scale_factor;
   m_Position.x = 0;
   if (m_Position.y >= m_MaxPosition.y - scale_factor) {
-    ZeroMem ((VOID *)gFrameBufferMemRegion, 4 * gWidth * gHeight);
+    // Bottom reached: clear the screen and continue on the first row.
+    ZeroMem ((VOID *)gFrameBufferMemRegion, (gBpp / 8) * gWidth * gHeight);
     FbConFlush();
     m_Position.y = 0;
-
-    if (intstate)
-      ArmEnableInterrupts();
-    goto paint;
   }
   else {
     Pixels = (void *)gFrameBufferMemRegion;
     Pixels += m_Position.y * ((gBpp / 8) * FONT_HEIGHT * gWidth);
-    ZeroMem(Pixels, ((gBpp / 8) * FONT_HEIGHT * gWidth) * scale_factor);   
+    ZeroMem(Pixels, ((gBpp / 8) * FONT_HEIGHT * gWidth) * scale_factor);
     FbConFlush();
-    if (intstate)
-      ArmEnableInterrupts();
   }
+
+done:
+  if (intstate)
+    ArmEnableInterrupts();
 }
 
 void FbConDrawglyph(

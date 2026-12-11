@@ -815,6 +815,20 @@ uint32_t sdhci_send_command(struct sdhci_host *host, struct mmc_command *cmd)
   /* Set the timeout value */
   REG_WRITE8(host, SDHCI_CMD_TIMEOUT, SDHCI_TIMEOUT_REG);
 
+  /*
+   * Write back and drop every cache line of the data buffer before the
+   * controller touches it.  For reads, a dirty line (e.g. the 0xAF pool fill
+   * of a freshly allocated EXT_CSD buffer) could otherwise be evicted while
+   * the DMA is running and overwrite the data the card just delivered; the
+   * invalidate after the transfer cannot undo that.
+   */
+  if (cmd->data_present) {
+    arch_clean_invalidate_cache_range(
+        (addr_t)cmd->data.data_ptr,
+        (cmd->data.blk_sz) ? (cmd->data.num_blocks * cmd->data.blk_sz)
+                           : (cmd->data.num_blocks * SDHCI_MMC_BLK_SZ));
+  }
+
   /* Check if data needs to be processed */
   if (cmd->data_present)
     sg_list = sdhci_adma_transfer(host, cmd, &sg_pages);

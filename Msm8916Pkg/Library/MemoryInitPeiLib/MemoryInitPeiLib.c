@@ -53,6 +53,19 @@ VOID AddHob(PARM_MEMORY_REGION_DESCRIPTOR_EX Desc)
   BuildResourceDescriptorHob(
       Desc->ResourceType, Desc->ResourceAttribute, Desc->Address, Desc->Length);
 
+  //
+  // MMIO windows only need the resource descriptor: an allocation HOB for
+  // them would put the whole peripheral space into the OS memory map.
+  // Conventional memory must stay free, and EfiMaxMemoryType is not a valid
+  // allocation type at all.
+  //
+  if ((Desc->HobOption == AddDev) ||
+      (Desc->ResourceType == EFI_RESOURCE_MEMORY_MAPPED_IO) ||
+      (Desc->MemoryType == EfiConventionalMemory) ||
+      (Desc->MemoryType >= EfiMaxMemoryType)) {
+    return;
+  }
+
   BuildMemoryAllocationHob(Desc->Address, Desc->Length, Desc->MemoryType);
 }
 

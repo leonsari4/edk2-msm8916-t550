@@ -29,7 +29,6 @@
   ASL|Msm8916Pkg/AcpiTables/Prebuilt_8916/dbg2.acpi
   ASL|Msm8916Pkg/AcpiTables/Prebuilt_8916/Gtdt.acpi
   ASL|Msm8916Pkg/AcpiTables/Prebuilt_8916/Madt.acpi
-  ASL|Msm8916Pkg/AcpiTables/Prebuilt_8916/bgrt.acpi
   ASL|Msm8916Pkg/AcpiTables/DSDT.AML
 
 [Packages]

@@ -219,6 +219,9 @@ static uint32_t mmc_decode_and_save_csd(struct mmc_card *card)
 						| (card->ext_csd[MMC_SEC_COUNT2] << MMC_SEC_COUNT2_SHIFT)
 						| card->ext_csd[MMC_SEC_COUNT1];
 			card->capacity = sec_count * MMC_BLK_SZ;
+			dprintf(CRITICAL, "eMMC: EXT_CSD SEC_COUNT %llu (%llu MiB)\n",
+					(unsigned long long)sec_count,
+					(unsigned long long)(card->capacity >> 20));
 		}
 	}
 
@@ -634,7 +637,8 @@ static uint32_t mmc_get_ext_csd(struct sdhci_host *host, struct mmc_card *card)
 	ASSERT(card->ext_csd);
 
 	DEBUG ((EFI_D_INFO | EFI_D_LOAD, "memset0\n"));
-	memset(card->ext_csd, 0, sizeof(card->ext_csd));
+	/* card->ext_csd is a pointer: clear the whole 512-byte buffer */
+	memset(card->ext_csd, 0, ROUNDUP(512, CACHE_LINE));
 	DEBUG ((EFI_D_INFO | EFI_D_LOAD, "memset1\n"));
 	memset((struct mmc_command *)&cmd, 0, sizeof(struct mmc_command));
 

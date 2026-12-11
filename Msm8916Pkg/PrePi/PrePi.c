@@ -21,6 +21,8 @@
 #include <Ppi/ArmMpCoreInfo.h>
 #include <Ppi/SecPerformance.h>
 
+#include <Library/FrameBufferSerialPortLib.h>
+
 #include "PrePi.h"
 #include "MDPRegs.h"
 
@@ -109,6 +111,9 @@ PrePiMain (
 
   // Flush FrameBuffer
   PaintScreen(0);
+
+  // The screen is blank again: restart the shared console cursor at row 0.
+  ((volatile FBCON_SHARED_STATE *)(UINTN)FBCON_SHARED_STATE_ADDR)->Magic = 0;
 
   /* Switch to 32bpp argb8888 and point the MDP at our framebuffer */
   MmioWrite32(PIPE_BASE + PIPE_SSPP_SRC0_ADDR, (UINT32)FbAddr);

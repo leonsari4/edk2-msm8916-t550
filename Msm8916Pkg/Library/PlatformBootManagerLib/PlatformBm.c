@@ -38,6 +38,10 @@
 
 #include "PlatformBm.h"
 
+// LK-style PMIC protocol (needs the LK integer typedefs)
+#include <Library/LKEnvLib.h>
+#include <Protocol/QcomPm8x41.h>
+
 #define DP_NODE_LEN(Type)                                                      \
   {                                                                            \
     (UINT8)sizeof(Type), (UINT8)(sizeof(Type) >> 8)                            \
@@ -1155,6 +1159,26 @@ VOID EFIAPI PlatformBootManagerAfterConsole(VOID)
   Print(L"Home/Power=Enter (hold=Esc), Vol+=Down (hold=Up), Vol-=Down\n");
 
   //
+  // The OS resets the SoC by dropping PS_HOLD (FADT reset register and
+  // Msm8916ResetSystemLib). Make the PMIC treat that as a hard reset rather
+  // than whatever the previous bootloader left configured.
+  //
+  {
+    QCOM_PM8X41_PROTOCOL *Pm8x41 = NULL;
+
+    Status = gBS->LocateProtocol(&gQcomPm8x41ProtocolGuid, NULL,
+                                 (VOID **)&Pm8x41);
+    if (!EFI_ERROR(Status) && (Pm8x41 != NULL) &&
+        (Pm8x41->pm8x41_reset_configure != NULL)) {
+      Pm8x41->pm8x41_reset_configure(PON_PSHOLD_HARD_RESET);
+      DEBUG((DEBUG_ERROR, "PlatformBm: PS_HOLD configured for hard reset\n"));
+    } else {
+      DEBUG((DEBUG_ERROR, "PlatformBm: PMIC protocol unavailable: %r\n",
+             Status));
+    }
+  }
+
+  //
   // Connect the rest of the devices.
   //
   EfiBootManagerConnectAll();
@@ -1297,6 +1321,13 @@ VOID EFIAPI PlatformBootManagerAfterConsole(VOID)
                gST->ConsoleInHandle, gST->ConIn, KeypadHandle, KeypadTextIn));
         gST->ConsoleInHandle = KeypadHandle;
         gST->ConIn           = KeypadTextIn;
+        //
+        // The system table was modified: its header CRC must be refreshed,
+        // otherwise OS loaders that validate gST (Windows bootmgr) see a
+        // corrupt table.
+        //
+        gST->Hdr.CRC32 = 0;
+        gBS->CalculateCrc32((VOID *)gST, gST->Hdr.HeaderSize, &gST->Hdr.CRC32);
       }
     }
     (void)KeypadPoll;

@@ -11,6 +11,23 @@ typedef struct _FBCON_COLOR {
   UINTN Background;
 } FBCON_COLOR, *PFBCON_COLOR;
 
+/*
+ * Console cursor shared by every module that links this library (PrePi,
+ * DxeCore and each driver have their own copy of the code and globals).
+ * Without it each module starts printing at row 0 and overwrites the log.
+ * Lives in the last page of the "Reser. Uncached0" boot-services region of
+ * DeviceMemoryMap.h, mapped non-cacheable so all modules see the same data.
+ * PrePi clears the magic after painting the screen.
+ */
+#define FBCON_SHARED_STATE_ADDR  0x803FF000
+#define FBCON_SHARED_MAGIC       0x4E434246 /* 'FBCN' */
+
+typedef struct _FBCON_SHARED_STATE {
+  UINT32         Magic;
+  UINT32         Reserved;
+  FBCON_POSITION Position;
+} FBCON_SHARED_STATE;
+
 enum FbConMsgType {
   /* type for menu */
   FBCON_COMMON_MSG = 0,

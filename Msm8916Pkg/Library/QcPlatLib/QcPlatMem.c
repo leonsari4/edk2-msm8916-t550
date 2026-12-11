@@ -40,6 +40,13 @@ AddHob
 		Desc.Length
 	);
 
+	if ((Desc.HobOption == AddDev) ||
+	    (Desc.ResourceType == EFI_RESOURCE_MEMORY_MAPPED_IO) ||
+	    (Desc.MemoryType == EfiConventionalMemory) ||
+	    (Desc.MemoryType >= EfiMaxMemoryType)) {
+		return;
+	}
+
 	BuildMemoryAllocationHob(
 		Desc.Address,
 		Desc.Length,
@@ -60,7 +67,7 @@ ArmPlatformGetVirtualMemoryMap (
                        MAX_ARM_MEMORY_REGION_DESCRIPTOR_COUNT));
 
     // Run through each memory descriptor
-    while (gDeviceMemoryDescriptorEx[Index].Address != (EFI_PHYSICAL_ADDRESS)0xFFFFFFFF)
+    while (gDeviceMemoryDescriptorEx[Index].Length != 0)
     {
         switch (gDeviceMemoryDescriptorEx[Index].HobOption)
         {

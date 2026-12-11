@@ -29,6 +29,7 @@
   PlatformBm.h
 
 [Packages]
+  ArmPkg/ArmPkg.dec
   EmbeddedPkg/EmbeddedPkg.dec
   MdeModulePkg/MdeModulePkg.dec
   MdePkg/MdePkg.dec
@@ -94,3 +95,4 @@
   gEdkiiPlatformBootManagerProtocolGuid
   gEFIDroidKeypadDeviceProtocolGuid
   gPlatformKeypadPollProtocolGuid
+  gQcomPm8x41ProtocolGuid

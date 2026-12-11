@@ -25,6 +25,8 @@
   
 [LibraryClasses.common.DXE_RUNTIME_DRIVER]
   VariablePolicyLib|MdeModulePkg/Library/VariablePolicyLib/VariablePolicyLibRuntimeDxe.inf
+  # Stock Samsung TrustZone has no PSCI: reset by dropping PS_HOLD instead.
+  ResetSystemLib|Msm8916Pkg/Library/Msm8916ResetSystemLib/Msm8916ResetSystemLib.inf
 
 [LibraryClasses.common]
   ArmLib|ArmPkg/Library/ArmLib/ArmBaseLib.inf

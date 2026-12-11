@@ -198,6 +198,11 @@ PlatformCallbackInitSlot(struct mmc_config_data *config)
   Instance->BlockMedia.BlockSize = dev->card.block_size;
   Instance->BlockMedia.LastBlock =
       dev->card.capacity / Instance->BlockMedia.BlockSize - 1;
+  //
+  // The SDHCI DMA path does cache maintenance on whole lines; ask callers
+  // (DiskIo, FAT, Windows bootmgr) for line-aligned buffers.
+  //
+  Instance->BlockMedia.IoAlign = (UINT32)CACHE_LINE;
 
   // Give every device a slighty different GUID
   Instance->DevicePath.Mmc.Guid.Data4[7] = config->slot;
@@ -443,17 +448,35 @@ MMCHSReadBlocks(
     return EFI_SUCCESS;
   }
 
-  OldTpl = gBS->RaiseTPL(TPL_NOTIFY);
-  RC     = mmc_read(Instance, (UINT64)Lba * BlockSize, Buffer, BufferSize);
-  gBS->RestoreTPL(OldTpl);
+  if (IS_CACHE_LINE_ALIGNED(Buffer)) {
+    OldTpl = gBS->RaiseTPL(TPL_NOTIFY);
+    RC     = mmc_read(Instance, (UINT64)Lba * BlockSize, Buffer, BufferSize);
+    gBS->RestoreTPL(OldTpl);
+  } else {
+    //
+    // Caller ignored IoAlign. DMA into a bounce buffer so cache maintenance
+    // on partial lines cannot corrupt data next to the caller's buffer.
+    //
+    VOID *Bounce = AllocatePages(EFI_SIZE_TO_PAGES(BufferSize));
+    if (Bounce == NULL) {
+      return EFI_OUT_OF_RESOURCES;
+    }
+    OldTpl = gBS->RaiseTPL(TPL_NOTIFY);
+    RC     = mmc_read(Instance, (UINT64)Lba * BlockSize, Bounce, BufferSize);
+    gBS->RestoreTPL(OldTpl);
+    if (RC == 0) {
+      CopyMem(Buffer, Bounce, BufferSize);
+    }
+    FreePages(Bounce, EFI_SIZE_TO_PAGES(BufferSize));
+  }
 
   /*
    * Trace SD (slot 2) reads so a Windows bootmgr failure can be correlated
-   * with the exact LBA where its FAT/BCD access stops.  The cap keeps a
-   * multi-hundred-megabyte WIM read from flooding the serial log.
+   * with the exact LBA where its FAT/BCD access stops.  Only the first reads
+   * and every failure are logged: each console line costs ~50 ms.
    */
   if ((Instance->DevicePath.Mmc.Guid.Data4[7] == 2) &&
-      (mReadTraceCount < 400)) {
+      ((mReadTraceCount < 64) || (RC != 0))) {
     mReadTraceCount++;
     DEBUG((DEBUG_ERROR,
            "MMCHS: sd read lba %lu blocks %u -> %r\n",
