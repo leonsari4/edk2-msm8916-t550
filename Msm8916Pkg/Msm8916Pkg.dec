@@ -52,6 +52,8 @@
   gMsm8916PkgTokenSpaceGuid.PcdMipiFrameBufferPixelBpp|32|UINT32|0x0000a403
   gMsm8916PkgTokenSpaceGuid.PcdMipiFrameBufferVisibleWidth|1080|UINT32|0x0000a404
   gMsm8916PkgTokenSpaceGuid.PcdMipiFrameBufferVisibleHeight|2160|UINT32|0x0000a405
+  # Height of the on-screen touch keyboard strip at the bottom (0: none)
+  gMsm8916PkgTokenSpaceGuid.PcdTouchKeyboardHeight|0|UINT32|0x0000a406
 
   # Device Info
   gMsm8916PkgTokenSpaceGuid.PcdDeviceVendor|"Samsung"|VOID*|0x0000a301

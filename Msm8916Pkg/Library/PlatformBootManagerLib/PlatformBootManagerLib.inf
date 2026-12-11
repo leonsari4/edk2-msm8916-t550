@@ -26,6 +26,8 @@
 
 [Sources]
   PlatformBm.c
+  ConInMux.c
+  ConInMux.h
   PlatformBm.h
 
 [Packages]

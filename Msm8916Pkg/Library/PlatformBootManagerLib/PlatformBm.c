@@ -37,6 +37,7 @@
 #include <Protocol/SimpleFileSystem.h>
 
 #include "PlatformBm.h"
+#include "ConInMux.h"
 
 // LK-style PMIC protocol (needs the LK integer typedefs)
 #include <Library/LKEnvLib.h>
@@ -1313,14 +1314,23 @@ VOID EFIAPI PlatformBootManagerAfterConsole(VOID)
           }
         }
 
-        // Clear anything queued while booting, then make the keypad the
-        // system console input. This bypasses ConSplitter entirely.
+        // Clear anything queued while booting, then make the keypad (read
+        // directly) plus ConSplitter the system console input.
         KeypadTextIn->Reset(KeypadTextIn, FALSE);
         DEBUG((DEBUG_ERROR,
                "PlatformBm: ConIn old handle=%p protocol=%p -> keypad handle=%p protocol=%p\n",
                gST->ConsoleInHandle, gST->ConIn, KeypadHandle, KeypadTextIn));
-        gST->ConsoleInHandle = KeypadHandle;
-        gST->ConIn           = KeypadTextIn;
+        //
+        // Keypad (and the touch keyboard, which feeds the keypad queue) plus
+        // ConSplitter for USB keyboards.  Fall back to the keypad alone.
+        //
+        Status = PlatformInstallConInMux(KeypadHandle);
+        if (EFI_ERROR(Status)) {
+          DEBUG((DEBUG_ERROR, "PlatformBm: input mux failed (%r), keypad only\n",
+                 Status));
+          gST->ConsoleInHandle = KeypadHandle;
+          gST->ConIn           = KeypadTextIn;
+        }
         //
         // The system table was modified: its header CRC must be refreshed,
         // otherwise OS loaders that validate gST (Windows bootmgr) see a

@@ -1895,10 +1895,17 @@ uint32_t mmc_sdhci_read(struct mmc_device *dev, void *dest,
 	/* send command */
 	mmc_ret = sdhci_send_command(&dev->host, &cmd);
 
-	/* For multi block read failures send stop command */
-	if (mmc_ret && num_blocks > 1)
+	/*
+	 * A failed transfer must be reported as a failure.  For multi block
+	 * transfers also send CMD12 so the card leaves the data state, but
+	 * never return the stop command's status: that turned failed reads
+	 * into "success" with garbage in the buffer.
+	 */
+	if (mmc_ret)
 	{
-		return mmc_stop_command(dev);
+		if (num_blocks > 1)
+			mmc_stop_command(dev);
+		return mmc_ret;
 	}
 
 	/*
@@ -1964,10 +1971,17 @@ uint32_t mmc_sdhci_write(struct mmc_device *dev, void *src,
 	/* send command */
 	mmc_ret = sdhci_send_command(&dev->host, &cmd);
 
-	/* For multi block write failures send stop command */
-	if (mmc_ret && num_blocks > 1)
+	/*
+	 * A failed transfer must be reported as a failure.  For multi block
+	 * transfers also send CMD12 so the card leaves the data state, but
+	 * never return the stop command's status: that turned failed writes
+	 * into "success" with garbage in the buffer.
+	 */
+	if (mmc_ret)
 	{
-		return mmc_stop_command(dev);
+		if (num_blocks > 1)
+			mmc_stop_command(dev);
+		return mmc_ret;
 	}
 
 	/*

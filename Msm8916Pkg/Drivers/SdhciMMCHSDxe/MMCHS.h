@@ -37,6 +37,9 @@ typedef struct {
   MMCHS_DEVICE_PATH     DevicePath;
   struct mmc_device *   MmcDev;
   EFI_EVENT             ExitBsEvent;
+  BOOLEAN               SingleBlockOnly; // CMD18 failed the init self-test
+  UINT64                ReadBytes;       // total bytes read (progress log)
+  UINT64                NextReportBytes;
 } BIO_INSTANCE;
 
 #define BIO_INSTANCE_SIGNATURE SIGNATURE_32('e', 'm', 'm', 'c')

@@ -36,6 +36,7 @@
   gMsm8916PkgTokenSpaceGuid.PcdMipiFrameBufferAddress
   gMsm8916PkgTokenSpaceGuid.PcdMipiFrameBufferWidth
   gMsm8916PkgTokenSpaceGuid.PcdMipiFrameBufferHeight
+  gMsm8916PkgTokenSpaceGuid.PcdTouchKeyboardHeight
 
 [Guids]
   gEfiMdeModulePkgTokenSpaceGuid

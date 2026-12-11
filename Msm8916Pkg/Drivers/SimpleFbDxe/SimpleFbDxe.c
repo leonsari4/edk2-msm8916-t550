@@ -56,8 +56,19 @@ DISPLAY_DEVICE_PATH mDisplayDevicePath = {
 
 /// Declares
 
-STATIC FRAME_BUFFER_CONFIGURE *mFrameBufferBltLibConfigure;
-STATIC UINTN                   mFrameBufferBltLibConfigureSize;
+//
+// Mode 0 is the whole panel.  With an on-screen keyboard
+// (PcdTouchKeyboardHeight != 0) mode 1 is the same framebuffer without the
+// bottom keyboard strip; it is the initial mode, so GraphicsConsole (whose
+// 800x600 default does not exist here) keeps text above the keyboard.  The
+// keyboard driver switches back to mode 0 before an OS loader runs.
+//
+#define SIMPLEFB_MAX_MODES 2
+
+STATIC EFI_GRAPHICS_OUTPUT_MODE_INFORMATION mModeInfo[SIMPLEFB_MAX_MODES];
+STATIC FRAME_BUFFER_CONFIGURE              *mFrameBufferBltLibConfigure[SIMPLEFB_MAX_MODES];
+STATIC UINTN                                mFrameBufferBltLibConfigureSize[SIMPLEFB_MAX_MODES];
+STATIC UINT32                               mModeCount;
 
 STATIC
 EFI_STATUS
@@ -93,18 +104,21 @@ DisplayQueryMode(
     OUT UINTN *SizeOfInfo, OUT EFI_GRAPHICS_OUTPUT_MODE_INFORMATION **Info)
 {
   EFI_STATUS Status;
+
+  if ((This == NULL) || (SizeOfInfo == NULL) || (Info == NULL) ||
+      (ModeNumber >= mModeCount)) {
+    return EFI_INVALID_PARAMETER;
+  }
+
   Status = gBS->AllocatePool(
       EfiBootServicesData, sizeof(EFI_GRAPHICS_OUTPUT_MODE_INFORMATION),
       (VOID **)Info);
+  if (EFI_ERROR(Status)) {
+    return Status;
+  }
 
-  ASSERT_EFI_ERROR(Status);
-
-  *SizeOfInfo                   = sizeof(EFI_GRAPHICS_OUTPUT_MODE_INFORMATION);
-  (*Info)->Version              = This->Mode->Info->Version;
-  (*Info)->HorizontalResolution = This->Mode->Info->HorizontalResolution;
-  (*Info)->VerticalResolution   = This->Mode->Info->VerticalResolution;
-  (*Info)->PixelFormat          = This->Mode->Info->PixelFormat;
-  (*Info)->PixelsPerScanLine    = This->Mode->Info->PixelsPerScanLine;
+  *SizeOfInfo = sizeof(EFI_GRAPHICS_OUTPUT_MODE_INFORMATION);
+  CopyMem(*Info, &mModeInfo[ModeNumber], sizeof(EFI_GRAPHICS_OUTPUT_MODE_INFORMATION));
 
   return EFI_SUCCESS;
 }
@@ -114,6 +128,28 @@ EFI_STATUS
 EFIAPI
 DisplaySetMode(IN EFI_GRAPHICS_OUTPUT_PROTOCOL *This, IN UINT32 ModeNumber)
 {
+  EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *Info;
+  EFI_TPL                               Tpl;
+
+  if (ModeNumber >= mModeCount) {
+    return EFI_UNSUPPORTED;
+  }
+
+  Info = &mModeInfo[ModeNumber];
+
+  Tpl = gBS->RaiseTPL(TPL_NOTIFY);
+  mDisplay.Mode->Mode = ModeNumber;
+  CopyMem(mDisplay.Mode->Info, Info, sizeof(EFI_GRAPHICS_OUTPUT_MODE_INFORMATION));
+  mDisplay.Mode->FrameBufferSize =
+      (UINTN)Info->PixelsPerScanLine * Info->VerticalResolution * FB_BYTES_PER_PIXEL;
+
+  /* UEFI: SetMode clears the visible screen to black. */
+  ZeroMem((VOID *)(UINTN)mDisplay.Mode->FrameBufferBase, mDisplay.Mode->FrameBufferSize);
+  gBS->RestoreTPL(Tpl);
+
+  WriteBackInvalidateDataCacheRange(
+      (VOID *)(UINTN)mDisplay.Mode->FrameBufferBase, mDisplay.Mode->FrameBufferSize);
+
   return EFI_SUCCESS;
 }
 
@@ -138,14 +174,41 @@ DisplayBlt(
   //
   Tpl    = gBS->RaiseTPL(TPL_NOTIFY);
   Status = FrameBufferBlt(
-      mFrameBufferBltLibConfigure, BltBuffer, BltOperation, SourceX, SourceY,
-      DestinationX, DestinationY, Width, Height, Delta);
+      mFrameBufferBltLibConfigure[mDisplay.Mode->Mode], BltBuffer, BltOperation,
+      SourceX, SourceY, DestinationX, DestinationY, Width, Height, Delta);
   gBS->RestoreTPL(Tpl);
 
   WriteBackInvalidateDataCacheRange(
-      (void *)mDisplay.Mode->FrameBufferBase, mDisplay.Mode->FrameBufferSize);
+      (void *)(UINTN)mDisplay.Mode->FrameBufferBase, mDisplay.Mode->FrameBufferSize);
 
   return RETURN_ERROR(Status) ? EFI_INVALID_PARAMETER : EFI_SUCCESS;
+}
+
+STATIC
+EFI_STATUS
+ConfigureBlt(IN UINT32 ModeNumber)
+{
+  RETURN_STATUS Status;
+
+  mFrameBufferBltLibConfigureSize[ModeNumber] = 0;
+  Status = FrameBufferBltConfigure(
+      (VOID *)(UINTN)mDisplay.Mode->FrameBufferBase, &mModeInfo[ModeNumber],
+      NULL, &mFrameBufferBltLibConfigureSize[ModeNumber]);
+  if (Status != RETURN_BUFFER_TOO_SMALL) {
+    return EFI_DEVICE_ERROR;
+  }
+
+  mFrameBufferBltLibConfigure[ModeNumber] =
+      AllocatePool(mFrameBufferBltLibConfigureSize[ModeNumber]);
+  if (mFrameBufferBltLibConfigure[ModeNumber] == NULL) {
+    return EFI_OUT_OF_RESOURCES;
+  }
+
+  Status = FrameBufferBltConfigure(
+      (VOID *)(UINTN)mDisplay.Mode->FrameBufferBase, &mModeInfo[ModeNumber],
+      mFrameBufferBltLibConfigure[ModeNumber],
+      &mFrameBufferBltLibConfigureSize[ModeNumber]);
+  return RETURN_ERROR(Status) ? EFI_DEVICE_ERROR : EFI_SUCCESS;
 }
 
 EFI_STATUS
@@ -156,6 +219,8 @@ SimpleFbDxeInitialize(
 
   EFI_STATUS Status             = EFI_SUCCESS;
   EFI_HANDLE hUEFIDisplayHandle = NULL;
+  UINT32     Index;
+  UINT32     InitialMode;
 
   /* Retrieve simple frame buffer from pre-SEC bootloader */
   DEBUG(
@@ -164,6 +229,7 @@ SimpleFbDxeInitialize(
   UINT32 MipiFrameBufferAddr   = FixedPcdGet32(PcdMipiFrameBufferAddress);
   UINT32 MipiFrameBufferWidth  = FixedPcdGet32(PcdMipiFrameBufferWidth);
   UINT32 MipiFrameBufferHeight = FixedPcdGet32(PcdMipiFrameBufferHeight);
+  UINT32 KeyboardHeight        = FixedPcdGet32(PcdTouchKeyboardHeight);
 
   /* Sanity check */
   if (MipiFrameBufferAddr == 0 || MipiFrameBufferWidth == 0 ||
@@ -197,44 +263,51 @@ SimpleFbDxeInitialize(
     ZeroMem(mDisplay.Mode->Info, sizeof(EFI_GRAPHICS_OUTPUT_MODE_INFORMATION));
   }
 
-  /* Set information */
-  mDisplay.Mode->MaxMode       = 1;
-  mDisplay.Mode->Mode          = 0;
-  mDisplay.Mode->Info->Version = 0;
+  /* SimpleFB runs on a8r8g8b8 (VIDEO_BPP32) */
+  mModeCount = 1;
+  mModeInfo[0].Version              = 0;
+  mModeInfo[0].HorizontalResolution = MipiFrameBufferWidth;
+  mModeInfo[0].VerticalResolution   = MipiFrameBufferHeight;
+  mModeInfo[0].PixelFormat          = PixelBlueGreenRedReserved8BitPerColor;
+  mModeInfo[0].PixelsPerScanLine    = MipiFrameBufferWidth;
 
-  mDisplay.Mode->Info->HorizontalResolution = MipiFrameBufferWidth;
-  mDisplay.Mode->Info->VerticalResolution   = MipiFrameBufferHeight;
+  if ((KeyboardHeight != 0) && (KeyboardHeight < MipiFrameBufferHeight / 2)) {
+    CopyMem(&mModeInfo[1], &mModeInfo[0], sizeof(mModeInfo[0]));
+    mModeInfo[1].VerticalResolution = MipiFrameBufferHeight - KeyboardHeight;
+    mModeCount = 2;
+  }
+  InitialMode = mModeCount - 1;
 
-  /* SimpleFB runs on a8r8g8b8 (VIDEO_BPP32) for DB410c */
-  UINT32               LineLength = MipiFrameBufferWidth * VNBYTES(VIDEO_BPP32);
-  UINT32               FrameBufferSize    = LineLength * MipiFrameBufferHeight;
-  EFI_PHYSICAL_ADDRESS FrameBufferAddress = MipiFrameBufferAddr;
-
-  mDisplay.Mode->Info->PixelsPerScanLine = MipiFrameBufferWidth;
-  mDisplay.Mode->Info->PixelFormat = PixelBlueGreenRedReserved8BitPerColor;
+  mDisplay.Mode->MaxMode         = mModeCount;
+  mDisplay.Mode->Mode            = InitialMode;
   mDisplay.Mode->SizeOfInfo      = sizeof(EFI_GRAPHICS_OUTPUT_MODE_INFORMATION);
-  mDisplay.Mode->FrameBufferBase = FrameBufferAddress;
-  mDisplay.Mode->FrameBufferSize = FrameBufferSize;
+  mDisplay.Mode->FrameBufferBase = (EFI_PHYSICAL_ADDRESS)MipiFrameBufferAddr;
+  CopyMem(mDisplay.Mode->Info, &mModeInfo[InitialMode], sizeof(mModeInfo[0]));
+  mDisplay.Mode->FrameBufferSize =
+      (UINTN)MipiFrameBufferWidth * mModeInfo[InitialMode].VerticalResolution *
+      FB_BYTES_PER_PIXEL;
 
   //
-  // Create the FrameBufferBltLib configuration.
+  // Create the FrameBufferBltLib configuration for every mode.
   //
-  Status = FrameBufferBltConfigure(
-      (VOID *)(UINTN)mDisplay.Mode->FrameBufferBase, mDisplay.Mode->Info,
-      mFrameBufferBltLibConfigure, &mFrameBufferBltLibConfigureSize);
-  if (Status == RETURN_BUFFER_TOO_SMALL) {
-    mFrameBufferBltLibConfigure = AllocatePool(mFrameBufferBltLibConfigureSize);
-    if (mFrameBufferBltLibConfigure != NULL) {
-      Status = FrameBufferBltConfigure(
-          (VOID *)(UINTN)mDisplay.Mode->FrameBufferBase, mDisplay.Mode->Info,
-          mFrameBufferBltLibConfigure, &mFrameBufferBltLibConfigureSize);
+  for (Index = 0; Index < mModeCount; Index++) {
+    Status = ConfigureBlt(Index);
+    if (EFI_ERROR(Status)) {
+      DEBUG((EFI_D_ERROR, "SimpleFbDxe: blt config for mode %u: %r\n", Index, Status));
+      return Status;
     }
   }
-  ASSERT_EFI_ERROR(Status);
 
-  ZeroMem((void *)FrameBufferAddress, FrameBufferSize);
+  /* Clear the whole panel, including a keyboard strip. */
+  ZeroMem((void *)(UINTN)MipiFrameBufferAddr,
+          (UINTN)MipiFrameBufferWidth * MipiFrameBufferHeight * FB_BYTES_PER_PIXEL);
   WriteBackInvalidateDataCacheRange(
-      (void *)FrameBufferAddress, FrameBufferSize);
+      (void *)(UINTN)MipiFrameBufferAddr,
+      (UINTN)MipiFrameBufferWidth * MipiFrameBufferHeight * FB_BYTES_PER_PIXEL);
+
+  DEBUG((EFI_D_ERROR, "SimpleFbDxe: %u mode(s), starting in %ux%u\n",
+         mModeCount, mModeInfo[InitialMode].HorizontalResolution,
+         mModeInfo[InitialMode].VerticalResolution));
 
   /* Register handle */
   Status = gBS->InstallMultipleProtocolInterfaces(

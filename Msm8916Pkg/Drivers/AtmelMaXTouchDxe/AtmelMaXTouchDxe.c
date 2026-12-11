@@ -39,6 +39,20 @@
 #define MXT_GEN_COMMAND_T6       6
 #define MXT_TOUCH_MULTI_T9       9
 #define MXT_TOUCH_KEYARRAY_T15   15
+#define MXT_TOUCH_MULTITOUCHSCREEN_T100 100
+
+/* T100 config offsets and bits (Linux atmel_mxt_ts.c) */
+#define MXT_T100_CFG1            1
+#define MXT_T100_XRANGE          13
+#define MXT_T100_YRANGE          24
+#define MXT_T100_CFG_SWITCHXY    0x20
+#define MXT_T100_DETECT          0x80
+#define MXT_T100_TYPE_MASK       0x70
+#define MXT_T100_RSVD_RPTIDS     2   /* first two report IDs: screen status */
+
+#define MXT_RPTID_NOMSG          0xFF
+#define MXT_MAX_MSGS_PER_POLL    8
+#define MXT_NO_TOUCH_ID          0xFF
 
 #define MXT_CMD_RESET            0x01
 #define MXT_RESET_TIME_MS        200
@@ -79,12 +93,18 @@ typedef struct {
   UINT8                         T9MaxId;
   UINT8                         T15MinId;
   UINT8                         T15MaxId;
+  UINT8                         T100MinId;
+  UINT8                         T100MaxId;
+  UINT16                        RangeX;      /* chip coordinate range (max value) */
+  UINT16                        RangeY;
+  UINT8                         ActiveTouchId;
 
   UINTN                         PollCount;
   UINTN                         PollCalls;
 
   EFI_ABSOLUTE_POINTER_STATE    State;
   BOOLEAN                       StateChanged;
+  BOOLEAN                       PendingRelease; /* lift seen before the press was read */
 } TOUCH_DEV;
 
 #define TOUCH_DEV_FROM_ABSPOINTER(a) CR(a, TOUCH_DEV, AbsPointer, TOUCH_DEV_SIGNATURE)
@@ -243,16 +263,32 @@ MxtReportIdBase (
 
 STATIC VOID
 TransformCoordinates (
-  IN OUT UINT64  *X,
-  IN OUT UINT64  *Y
+  IN     TOUCH_DEV  *Dev,
+  IN OUT UINT64     *X,
+  IN OUT UINT64     *Y
   )
 {
   UINT64 Tmp;
+  UINT64 RangeX = Dev->RangeX;
+  UINT64 RangeY = Dev->RangeY;
 
   if (FixedPcdGetBool(PcdTouchSwapXY)) {
-    Tmp = *X;
-    *X  = *Y;
-    *Y  = Tmp;
+    Tmp    = *X;
+    *X     = *Y;
+    *Y     = Tmp;
+    Tmp    = RangeX;
+    RangeX = RangeY;
+    RangeY = Tmp;
+  }
+
+  /*
+   * Scale the chip's coordinate range (T100 XRANGE/YRANGE, 4095 on GT510)
+   * to the reported range (PcdTouchMaxX/Y = screen pixels).  The chip's own
+   * CFG1 already applies its orientation.
+   */
+  if ((RangeX != 0) && (RangeY != 0)) {
+    *X = (*X * FixedPcdGet32(PcdTouchMaxX)) / (RangeX + 1);
+    *Y = (*Y * FixedPcdGet32(PcdTouchMaxY)) / (RangeY + 1);
   }
 
   if (*X > (UINT64)FixedPcdGet32(PcdTouchMaxX) - 1) {
@@ -272,11 +308,126 @@ TransformCoordinates (
 
 STATIC UINTN mTouchReportLogs = 0;
 
+STATIC VOID
+MxtUpdateState (
+  IN TOUCH_DEV  *Dev,
+  IN BOOLEAN    Touching,
+  IN UINT64     X,
+  IN UINT64     Y
+  )
+{
+  if (Touching != ((Dev->State.ActiveButtons & EFI_ABSP_TouchActive) != 0) ||
+      X != Dev->State.CurrentX || Y != Dev->State.CurrentY) {
+    Dev->State.CurrentX      = X;
+    Dev->State.CurrentY      = Y;
+    Dev->State.CurrentZ      = 0;
+    Dev->State.ActiveButtons = Touching ? EFI_ABSP_TouchActive : 0;
+    Dev->StateChanged        = TRUE;
+  }
+}
+
 /*
- * Read one T5 message.  This is deliberately called on demand (GetState /
- * WaitForInput), not from a periodic timer: the bit-banged I2C transfer can
- * block for milliseconds, and a timer notification at TPL_NOTIFY starves
- * the keypad and BDS timers at TPL_CALLBACK.
+ * Handle one T5 message.  Returns FALSE when the controller had no message
+ * queued (report ID 0xFF).
+ */
+STATIC BOOLEAN
+MxtProcessMessage (
+  IN TOUCH_DEV  *Dev,
+  IN UINT8      *Msg
+  )
+{
+  UINT8   ReportId = Msg[0];
+  UINT64  X;
+  UINT64  Y;
+
+  if ((ReportId == MXT_RPTID_NOMSG) || (ReportId == 0)) {
+    return FALSE;
+  }
+
+  if (Dev->T100MinId != 0 && ReportId >= Dev->T100MinId &&
+      ReportId <= Dev->T100MaxId) {
+    UINT8    Id;
+    UINT8    StatusByte = Msg[1];
+    BOOLEAN  Detect     = (StatusByte & MXT_T100_DETECT) != 0;
+
+    /* The first two T100 report IDs are screen status, not touches. */
+    if (ReportId < Dev->T100MinId + MXT_T100_RSVD_RPTIDS) {
+      return TRUE;
+    }
+    Id = (UINT8)(ReportId - Dev->T100MinId - MXT_T100_RSVD_RPTIDS);
+
+    X = (UINT64)(Msg[2] | (Msg[3] << 8));
+    Y = (UINT64)(Msg[4] | (Msg[5] << 8));
+    if (mTouchReportLogs++ < 20) {
+      DEBUG((EFI_D_ERROR,
+             "maXTouch: T100 id %u status %02x raw %u,%u\n",
+             Id, StatusByte, (UINT32)X, (UINT32)Y));
+    }
+
+    /* Follow one finger: the first one down until it is lifted. */
+    if (Dev->ActiveTouchId == MXT_NO_TOUCH_ID) {
+      if (!Detect) {
+        return TRUE;
+      }
+      Dev->ActiveTouchId = Id;
+    } else if (Id != Dev->ActiveTouchId) {
+      return TRUE;
+    }
+
+    TransformCoordinates(Dev, &X, &Y);
+    if (Detect) {
+      Dev->PendingRelease = FALSE;
+      MxtUpdateState(Dev, TRUE, X, Y);
+    } else {
+      Dev->ActiveTouchId = MXT_NO_TOUCH_ID;
+      if (Dev->StateChanged &&
+          ((Dev->State.ActiveButtons & EFI_ABSP_TouchActive) != 0)) {
+        /*
+         * A quick tap: press and lift arrived in one poll.  Report the
+         * press first; GetState reports the lift on the next call.
+         */
+        Dev->PendingRelease = TRUE;
+      } else {
+        MxtUpdateState(Dev, FALSE, Dev->State.CurrentX, Dev->State.CurrentY);
+      }
+    }
+    return TRUE;
+  }
+
+  if (Dev->T9MinId != 0 && ReportId >= Dev->T9MinId && ReportId <= Dev->T9MaxId) {
+    UINT8 StatusByte = Msg[1];
+    BOOLEAN Touching;
+
+    /* T9 packs 12-bit coordinates: x = msg[2]<<4 | msg[4]>>4 (Linux). */
+    X = (UINT64)((Msg[2] << 4) | (Msg[4] >> 4));
+    Y = (UINT64)((Msg[3] << 4) | (Msg[4] & 0x0F));
+    Touching = (StatusByte & 0x80) != 0;
+    if (mTouchReportLogs++ < 20) {
+      DEBUG((EFI_D_ERROR,
+             "maXTouch: T9 report %u status %02x raw %u,%u\n",
+             ReportId, StatusByte, (UINT32)X, (UINT32)Y));
+    }
+    TransformCoordinates(Dev, &X, &Y);
+    MxtUpdateState(Dev, Touching, X, Y);
+    return TRUE;
+  }
+
+  if (Dev->T15MinId != 0 && ReportId >= Dev->T15MinId &&
+      ReportId <= Dev->T15MaxId) {
+    if (mTouchReportLogs++ < 20) {
+      DEBUG((EFI_D_ERROR, "maXTouch: T15 report %u status %02x %02x\n",
+             ReportId, Msg[1], Msg[2]));
+    }
+  }
+
+  return TRUE;
+}
+
+/*
+ * Read queued T5 messages.  This is deliberately called on demand
+ * (GetState / WaitForInput), not from a periodic timer: the bit-banged I2C
+ * transfer can block for milliseconds, and a timer notification at
+ * TPL_NOTIFY starves the keypad and BDS timers at TPL_CALLBACK.
  */
 STATIC VOID
 MxtPoll (
@@ -286,10 +437,7 @@ MxtPoll (
   EFI_STATUS Status;
   UINT8      Msg[16];
   UINTN      Count;
-  UINT8      ReportId;
-  BOOLEAN    Touching = FALSE;
-  UINT64     X = Dev->State.CurrentX;
-  UINT64     Y = Dev->State.CurrentY;
+  UINTN      Index;
 
   if (Dev->T5Start == 0) {
     return;
@@ -303,59 +451,33 @@ MxtPoll (
     Count = sizeof(Msg);
   }
 
-  Status = MxtReadReg(Dev, Dev->T5Start, Count, Msg);
-  if (EFI_ERROR(Status)) {
+  for (Index = 0; Index < MXT_MAX_MSGS_PER_POLL; Index++) {
+    Status = MxtReadReg(Dev, Dev->T5Start, Count, Msg);
+    if (EFI_ERROR(Status)) {
+      if (Dev->PollCount < 3) {
+        DEBUG((EFI_D_ERROR, "maXTouch: T5 read failed: %r (poll %u)\n",
+               Status, (UINT32)Dev->PollCount));
+      }
+      Dev->PollCount++;
+      GpioI2cInit(&Dev->Bus);
+      return;
+    }
+
     if (Dev->PollCount < 3) {
-      DEBUG((EFI_D_ERROR, "maXTouch: T5 read failed: %r (poll %u)\n",
-             Status, (UINT32)Dev->PollCount));
+      DEBUG((EFI_D_ERROR,
+             "maXTouch: T5 msg %02x %02x %02x %02x %02x %02x %02x %02x\n",
+             Msg[0], Msg[1], Msg[2], Msg[3], Msg[4], Msg[5], Msg[6], Msg[7]));
     }
     Dev->PollCount++;
-    return;
-  }
 
-  ReportId = Msg[0];
-  if (Dev->PollCount < 3) {
-    DEBUG((EFI_D_ERROR,
-           "maXTouch: T5 msg %02x %02x %02x %02x %02x %02x %02x %02x "
-           "report %u\n",
-           Msg[0], Msg[1], Msg[2], Msg[3], Msg[4], Msg[5], Msg[6], Msg[7],
-           ReportId));
-  }
-  Dev->PollCount++;
-
-  if (ReportId == 0) {
-    return;
-  }
-
-  if (Dev->T9MinId != 0 && ReportId >= Dev->T9MinId && ReportId <= Dev->T9MaxId) {
-    UINT8 StatusByte = Msg[1];
-    X = (UINT64)(Msg[2] | (Msg[3] << 8));
-    Y = (UINT64)(Msg[4] | (Msg[5] << 8));
-    Touching = (StatusByte & 0x01) != 0;
-    TransformCoordinates(&X, &Y);
-    if (mTouchReportLogs++ < 20) {
-      DEBUG((EFI_D_ERROR,
-             "maXTouch: T9 report %u status %02x raw %u,%u -> %u,%u\n",
-             ReportId, StatusByte,
-             (UINT32)(Msg[2] | (Msg[3] << 8)),
-             (UINT32)(Msg[4] | (Msg[5] << 8)),
-             (UINT32)X, (UINT32)Y));
+    if (!MxtProcessMessage(Dev, Msg)) {
+      return;
     }
-  } else if (Dev->T15MinId != 0 && ReportId >= Dev->T15MinId &&
-             ReportId <= Dev->T15MaxId) {
-    if (mTouchReportLogs++ < 20) {
-      DEBUG((EFI_D_ERROR, "maXTouch: T15 report %u status %02x %02x\n",
-             ReportId, Msg[1], Msg[2]));
-    }
-  }
 
-  if (Touching != ((Dev->State.ActiveButtons & EFI_ABSP_TouchActive) != 0) ||
-      X != Dev->State.CurrentX || Y != Dev->State.CurrentY) {
-    Dev->State.CurrentX      = X;
-    Dev->State.CurrentY      = Y;
-    Dev->State.CurrentZ      = 0;
-    Dev->State.ActiveButtons = Touching ? EFI_ABSP_TouchActive : 0;
-    Dev->StateChanged        = TRUE;
+    /* INT released: queue empty. */
+    if ((Dev->IntGpio != GPIO_NONE) && (gGpioTlmm->Get(Dev->IntGpio) != 0)) {
+      return;
+    }
   }
 }
 
@@ -394,7 +516,8 @@ TouchReset (
 
   OldTpl = gBS->RaiseTPL(TPL_NOTIFY);
   ZeroMem(&Dev->State, sizeof(Dev->State));
-  Dev->StateChanged = FALSE;
+  Dev->StateChanged   = FALSE;
+  Dev->PendingRelease = FALSE;
   gBS->RestoreTPL(OldTpl);
 
   return EFI_SUCCESS;
@@ -418,6 +541,11 @@ TouchGetState (
   MxtPollIfPending(Dev);
 
   OldTpl = gBS->RaiseTPL(TPL_NOTIFY);
+  if (!Dev->StateChanged && Dev->PendingRelease) {
+    Dev->PendingRelease      = FALSE;
+    Dev->State.ActiveButtons = 0;
+    Dev->StateChanged        = TRUE;
+  }
   if (Dev->StateChanged) {
     CopyMem(State, &Dev->State, sizeof(*State));
     Dev->StateChanged = FALSE;
@@ -439,7 +567,7 @@ TouchWaitForInput (
 
   MxtPollIfPending(Dev);
 
-  if (Dev->StateChanged) {
+  if (Dev->StateChanged || Dev->PendingRelease) {
     gBS->SignalEvent(Event);
   }
 }
@@ -538,6 +666,7 @@ AtmelMaXTouchDxeInitialize (
   Dev->IntGpio          = FixedPcdGet32(PcdTouchIntGpio);
   Dev->PowerGpio        = FixedPcdGet32(PcdTouchPowerEnableGpio);
   Dev->ResetGpio        = FixedPcdGet32(PcdTouchResetGpio);
+  Dev->ActiveTouchId    = MXT_NO_TOUCH_ID;
 
   MxtEnsureTouchRail();
   MxtPowerOn(Dev);
@@ -663,6 +792,43 @@ AtmelMaXTouchDxeInitialize (
                             Obj->NumReportIds * (Obj->Instances + 1) - 1);
     DEBUG((EFI_D_ERROR, "maXTouch: T15 report ids %u..%u size %u\n",
            Dev->T15MinId, Dev->T15MaxId, (UINT32)Obj->Size + 1));
+  }
+
+  Obj = MxtGetObject(Dev, MXT_TOUCH_MULTITOUCHSCREEN_T100);
+  if (Obj != NULL) {
+    UINT8 Range[2];
+    UINT8 Cfg1 = 0;
+
+    Rid = MxtReportIdBase(Dev, Obj);
+    Dev->T100MinId = Rid;
+    Dev->T100MaxId = (UINT8)(Rid +
+                             Obj->NumReportIds * (Obj->Instances + 1) - 1);
+
+    if (!EFI_ERROR(MxtReadRegRetry(Dev, Obj->StartAddress + MXT_T100_XRANGE, 2, Range))) {
+      Dev->RangeX = (UINT16)(Range[0] | (Range[1] << 8));
+    }
+    if (!EFI_ERROR(MxtReadRegRetry(Dev, Obj->StartAddress + MXT_T100_YRANGE, 2, Range))) {
+      Dev->RangeY = (UINT16)(Range[0] | (Range[1] << 8));
+    }
+    MxtReadRegRetry(Dev, Obj->StartAddress + MXT_T100_CFG1, 1, &Cfg1);
+    if (Dev->RangeX == 0) {
+      Dev->RangeX = 4095;
+    }
+    if (Dev->RangeY == 0) {
+      Dev->RangeY = 4095;
+    }
+    if ((Cfg1 & MXT_T100_CFG_SWITCHXY) != 0) {
+      UINT16 Tmp  = Dev->RangeX;
+      Dev->RangeX = Dev->RangeY;
+      Dev->RangeY = Tmp;
+    }
+    DEBUG((EFI_D_ERROR,
+           "maXTouch: T100 report ids %u..%u range %ux%u cfg1 %02x\n",
+           Dev->T100MinId, Dev->T100MaxId, Dev->RangeX, Dev->RangeY, Cfg1));
+  } else if (Dev->T9MinId != 0) {
+    /* T9: assume 12-bit coordinates (stock DT mxts,tsp_coord 0xfff). */
+    Dev->RangeX = 4095;
+    Dev->RangeY = 4095;
   }
 
   Obj = MxtGetObject(Dev, MXT_GEN_COMMAND_T6);

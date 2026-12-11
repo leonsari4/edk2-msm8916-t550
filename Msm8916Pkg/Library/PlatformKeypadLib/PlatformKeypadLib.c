@@ -114,13 +114,16 @@ typedef struct {
 
 EFI_STATUS EFIAPI PlatformKeypadStartPoll(VOID);
 EFI_STATUS EFIAPI PlatformKeypadPollPmicKeys(VOID);
+EFI_STATUS EFIAPI PlatformKeypadInjectKey(IN CONST EFI_KEY_DATA *KeyData);
 
 STATIC PLATFORM_KEYPAD_DEV *mKeypadDev = NULL;
 STATIC UINTN                mReadKeyLogCount = 0;
+STATIC UINTN                mDeliveredLogCount = 0;
 
 STATIC CONST PLATFORM_KEYPAD_POLL_PROTOCOL mKeypadPollProtocol = {
   PlatformKeypadStartPoll,
-  PlatformKeypadPollPmicKeys
+  PlatformKeypadPollPmicKeys,
+  PlatformKeypadInjectKey
 };
 
 STATIC
@@ -177,11 +180,24 @@ PushKey (
        !IsNull(&Dev->NotifyList, Link);
        Link = GetNextNode(&Dev->NotifyList, Link)) {
     Notify = BASE_CR(Link, PLATFORM_KEY_NOTIFY, Link);
-    if (Notify->Function != NULL &&
-        Notify->KeyData.Key.ScanCode == KeyData->Key.ScanCode &&
-        Notify->KeyData.Key.UnicodeChar == KeyData->Key.UnicodeChar) {
-      Notify->Function((EFI_KEY_DATA *)KeyData);
+    //
+    // Same rule as UsbKbDxe IsKeyRegistered(): scan code and character must
+    // match; a non-zero registered shift/toggle state must match exactly.
+    //
+    if ((Notify->Function == NULL) ||
+        (Notify->KeyData.Key.ScanCode != KeyData->Key.ScanCode) ||
+        (Notify->KeyData.Key.UnicodeChar != KeyData->Key.UnicodeChar)) {
+      continue;
     }
+    if ((Notify->KeyData.KeyState.KeyShiftState != 0) &&
+        (Notify->KeyData.KeyState.KeyShiftState != KeyData->KeyState.KeyShiftState)) {
+      continue;
+    }
+    if ((Notify->KeyData.KeyState.KeyToggleState != 0) &&
+        (Notify->KeyData.KeyState.KeyToggleState != KeyData->KeyState.KeyToggleState)) {
+      continue;
+    }
+    Notify->Function((EFI_KEY_DATA *)KeyData);
   }
 }
 
@@ -571,7 +587,12 @@ PlatformKeypadReadKeyStrokeEx (
     DEBUG((DEBUG_ERROR, "PlatformKeypad: ReadKeyStrokeEx restore done\n"));
   }
 
-  if (!EFI_ERROR(Status)) {
+  //
+  // Only the first few keys: every log line is drawn over the console, which
+  // would scribble over text typed on the touch keyboard.
+  //
+  if (!EFI_ERROR(Status) && (mDeliveredLogCount < 8)) {
+    mDeliveredLogCount++;
     DEBUG((DEBUG_ERROR,
            "PlatformKeypad: delivered scan=%x char=%x\n",
            KeyData->Key.ScanCode, KeyData->Key.UnicodeChar));
@@ -810,4 +831,30 @@ PlatformKeypadPollPmicKeys (
 
   PollPmicButtons(Dev);
   return Dev->PmicKeysEnabled ? EFI_SUCCESS : EFI_NOT_READY;
+}
+
+/**
+  Queue a key from another input source (on-screen touch keyboard).
+**/
+EFI_STATUS
+EFIAPI
+PlatformKeypadInjectKey (
+  IN CONST EFI_KEY_DATA  *KeyData
+  )
+{
+  EFI_TPL       OldTpl;
+  EFI_KEY_DATA  Copy;
+
+  if (KeyData == NULL) {
+    return EFI_INVALID_PARAMETER;
+  }
+  if (mKeypadDev == NULL) {
+    return EFI_NOT_READY;
+  }
+
+  CopyMem(&Copy, KeyData, sizeof(Copy));
+  OldTpl = gBS->RaiseTPL(TPL_NOTIFY);
+  PushKey(mKeypadDev, &Copy);
+  gBS->RestoreTPL(OldTpl);
+  return EFI_SUCCESS;
 }

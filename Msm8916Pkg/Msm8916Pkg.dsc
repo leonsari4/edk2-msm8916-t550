@@ -356,6 +356,7 @@
   # Touch (Atmel maXTouch)
   #
   Msm8916Pkg/Drivers/AtmelMaXTouchDxe/AtmelMaXTouchDxe.inf
+  Msm8916Pkg/Drivers/TouchKeyboardDxe/TouchKeyboardDxe.inf
 
   Msm8916Pkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf
 
@@ -401,6 +402,11 @@
   MdeModulePkg/Universal/Acpi/AcpiPlatformDxe/AcpiPlatformDxe.inf
   MdeModulePkg/Universal/Acpi/BootGraphicsResourceTableDxe/BootGraphicsResourceTableDxe.inf
   Msm8916Pkg/AcpiTables/AcpiTables.inf
+
+  #
+  # Secondary CPUs: ACPI parking protocol
+  #
+  Msm8916Pkg/Drivers/MpParkDxe/MpParkDxe.inf
 
   #
   # FDT support

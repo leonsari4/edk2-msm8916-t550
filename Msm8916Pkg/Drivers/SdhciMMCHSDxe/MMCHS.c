@@ -169,6 +169,92 @@ DumpPartitionTable (
   FreePool(Buf);
 }
 
+#define MMC_SELFTEST_BLOCKS 16
+
+STATIC UINT32
+mmc_read(BIO_INSTANCE *Instance, UINT64 data_addr, UINT32 *out, UINT32 data_len);
+
+/*
+ * v0.44 forced one block per transfer on the SD slot because CMD18 failed
+ * with an auto-CMD error.  That was most likely caused by the SCR (read by
+ * DMA without cache maintenance before v0.45) claiming CMD23 support the
+ * card does not have.  Reading a large file such as boot.wim one block at a
+ * time takes many minutes, so check multi-block reads once per card and
+ * only fall back to single blocks if they really fail or return different
+ * data.
+ */
+STATIC VOID
+MmcMultiBlockSelfTest (
+  IN BIO_INSTANCE  *Instance
+  )
+{
+  UINT32  BlockSize = Instance->BlockMedia.BlockSize;
+  UINTN   Size;
+  UINTN   Pages;
+  UINT8   *Multi;
+  UINT8   *Single;
+  UINT32  Ret;
+  UINT32  Index;
+  BOOLEAN Ok = FALSE;
+
+  Instance->SingleBlockOnly = FALSE;
+  if ((BlockSize == 0) ||
+      (Instance->BlockMedia.LastBlock + 1 < MMC_SELFTEST_BLOCKS)) {
+    return;
+  }
+
+  Size   = (UINTN)BlockSize * MMC_SELFTEST_BLOCKS;
+  Pages  = EFI_SIZE_TO_PAGES(Size);
+  Multi  = AllocatePages(Pages);
+  Single = AllocatePages(Pages);
+  if ((Multi == NULL) || (Single == NULL)) {
+    DEBUG((DEBUG_ERROR, "MMCHS: self-test: out of memory, using single blocks\n"));
+    Instance->SingleBlockOnly = TRUE;
+    goto Done;
+  }
+
+  SetMem(Multi, Size, 0x5A);
+  SetMem(Single, Size, 0xA5);
+
+  /* Reference data, one block per command */
+  Instance->SingleBlockOnly = TRUE;
+  Ret = 0;
+  for (Index = 0; (Index < MMC_SELFTEST_BLOCKS) && (Ret == 0); Index++) {
+    Ret = mmc_read(Instance, (UINT64)Index * BlockSize,
+                   (UINT32 *)(Single + (UINTN)Index * BlockSize), BlockSize);
+  }
+  if (Ret != 0) {
+    DEBUG((DEBUG_ERROR, "MMCHS: self-test: single-block read failed (%u)\n", Ret));
+    goto Done;
+  }
+
+  /* Same blocks with one CMD18 */
+  Instance->SingleBlockOnly = FALSE;
+  Ret = mmc_read(Instance, 0, (UINT32 *)Multi, (UINT32)Size);
+  if (Ret != 0) {
+    DEBUG((DEBUG_ERROR, "MMCHS: self-test: CMD18 read failed (%u)\n", Ret));
+  } else if (CompareMem(Multi, Single, Size) != 0) {
+    DEBUG((DEBUG_ERROR, "MMCHS: self-test: CMD18 data differs from CMD17 data\n"));
+  } else {
+    Ok = TRUE;
+  }
+
+Done:
+  Instance->SingleBlockOnly = !Ok;
+  DEBUG((DEBUG_ERROR,
+         "MMCHS: slot %u: SCR bus widths %x cmd23 %u -> %a-block reads\n",
+         (UINT32)Instance->DevicePath.Mmc.Guid.Data4[7],
+         (UINT32)Instance->MmcDev->card.scr.bus_widths,
+         Instance->MmcDev->card.scr.cmd23_support ? 1 : 0,
+         Ok ? "multi" : "single"));
+  if (Multi != NULL) {
+    FreePages(Multi, Pages);
+  }
+  if (Single != NULL) {
+    FreePages(Single, Pages);
+  }
+}
+
 STATIC struct mmc_device *
 PlatformCallbackInitSlot(struct mmc_config_data *config)
 {
@@ -206,6 +292,12 @@ PlatformCallbackInitSlot(struct mmc_config_data *config)
 
   // Give every device a slighty different GUID
   Instance->DevicePath.Mmc.Guid.Data4[7] = config->slot;
+
+  // The eMMC always worked with CMD18; test the SD card.
+  if (config->slot == 2) {
+    MmcMultiBlockSelfTest(Instance);
+  }
+  Instance->NextReportBytes = 32ULL * 1024 * 1024;
 
   // Register for ExitBS event
   Status = gBS->CreateEventEx(
@@ -349,11 +441,10 @@ mmc_read(BIO_INSTANCE *Instance, UINT64 data_addr, UINT32 *out, UINT32 data_len)
   block_size = Instance->BlockMedia.BlockSize;
 
   /*
-   * The SD slot on this board rejects CMD18 multi-block reads with an
-   * auto-CMD12 error, while CMD17 single-block reads work.  Use one block
-   * per transfer for slot 2; eMMC (slot 1) keeps the fast path.
+   * Single-block (CMD17) transfers only if CMD18 failed the self-test run
+   * when the slot was initialised (see MmcMultiBlockSelfTest()).
    */
-  if (Instance->DevicePath.Mmc.Guid.Data4[7] == 2) {
+  if (Instance->SingleBlockOnly) {
     read_size = block_size;
   }
 
@@ -475,6 +566,21 @@ MMCHSReadBlocks(
    * with the exact LBA where its FAT/BCD access stops.  Only the first reads
    * and every failure are logged: each console line costs ~50 ms.
    */
+  /*
+   * Progress: winload reads all of boot.wim into a RAM disk while only the
+   * Windows logo is on screen.  A line every 32 MiB shows that it is still
+   * loading instead of hung.
+   */
+  if (RC == 0) {
+    Instance->ReadBytes += BufferSize;
+    if (Instance->ReadBytes >= Instance->NextReportBytes) {
+      DEBUG((DEBUG_ERROR, "MMCHS: slot %u: %lu MiB read\n",
+             (UINT32)Instance->DevicePath.Mmc.Guid.Data4[7],
+             Instance->ReadBytes >> 20));
+      Instance->NextReportBytes = Instance->ReadBytes + 32ULL * 1024 * 1024;
+    }
+  }
+
   if ((Instance->DevicePath.Mmc.Guid.Data4[7] == 2) &&
       ((mReadTraceCount < 64) || (RC != 0))) {
     mReadTraceCount++;

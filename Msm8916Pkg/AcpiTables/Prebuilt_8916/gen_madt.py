@@ -5,11 +5,13 @@ ACPI 6.0 MADT (revision 4) with 80-byte GICC entries.  ARM64 Windows
 identifies processors by the GICC MPIDR field, which the old 40-byte
 (ACPI 5.0) entries do not have.
 
-Secondary cores: the FADT does not claim PSCI, so the OS would start them
-through the ARM parking protocol (mailboxes at PARK_BASE + 0x1000 * n).  This
-firmware never parks the secondaries in such a mailbox (stock Samsung
-TrustZone brings cores up via SCM calls instead), so only CPU0 is marked
-enabled.  Set ENABLED_CPUS to 4 once an MpPark implementation exists.
+Secondary cores: the FADT does not claim PSCI, so the OS starts them through
+the ARM parking protocol (mailboxes at PARK_BASE + 0x1000 * (n + 1)).
+Drivers/MpParkDxe starts CPU1-3 (TrustZone SCM cold-boot address + ACC power
+up, as on the stock kernel) into a spin loop on those mailboxes and sets the
+GICC Enabled flag at ReadyToBoot for each core that really arrived.  The
+static table therefore keeps only CPU0 enabled: a core that fails to start
+is never offered to the OS.
 
 Usage: python3 gen_madt.py [output]   (default: Madt.acpi next to this file)
 """

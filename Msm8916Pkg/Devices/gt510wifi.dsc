@@ -22,6 +22,8 @@
   gMsm8916PkgTokenSpaceGuid.PcdMipiFrameBufferPixelBpp|32
   gMsm8916PkgTokenSpaceGuid.PcdMipiFrameBufferVisibleWidth|768
   gMsm8916PkgTokenSpaceGuid.PcdMipiFrameBufferVisibleHeight|1024
+  # On-screen touch keyboard strip (5 rows x 64 px) below the console
+  gMsm8916PkgTokenSpaceGuid.PcdTouchKeyboardHeight|320
 
   # SD card detect
   gQcomTokenSpaceGuid.PcdSdCardDetectGpio|38
@@ -34,8 +36,10 @@
   gQcomTokenSpaceGuid.PcdTouchIntGpio|13
   gQcomTokenSpaceGuid.PcdTouchPowerEnableGpio|73
   gQcomTokenSpaceGuid.PcdTouchResetGpio|114
-  gQcomTokenSpaceGuid.PcdTouchMaxX|1024
-  gQcomTokenSpaceGuid.PcdTouchMaxY|768
+  # Screen pixels (portrait 768x1024).  Stock DT tsp_coord: 31 X / 45 Y
+  # nodes, 4095x4095, so the chip's X runs along the 768-pixel side.
+  gQcomTokenSpaceGuid.PcdTouchMaxX|768
+  gQcomTokenSpaceGuid.PcdTouchMaxY|1024
   gQcomTokenSpaceGuid.PcdTouchInvertX|FALSE
   gQcomTokenSpaceGuid.PcdTouchInvertY|FALSE
   gQcomTokenSpaceGuid.PcdTouchSwapXY|FALSE

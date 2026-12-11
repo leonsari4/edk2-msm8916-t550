@@ -1,0 +1,51 @@
+## @file
+#  On-screen touch keyboard (maXTouch + framebuffer strip).
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = TouchKeyboardDxe
+  FILE_GUID                      = 5644FEEA-4B4E-4F87-8B1E-11C049AE0FD0
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = TouchKeyboardDxeInitialize
+
+[Sources.common]
+  TouchKeyboardDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  ShellPkg/ShellPkg.dec
+  Msm8916Pkg/Msm8916Pkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  CacheMaintenanceLib
+  DebugLib
+  DevicePathLib
+  MemoryAllocationLib
+  PrintLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiLib
+  UefiRuntimeServicesTableLib
+
+[Guids]
+  gEfiEventReadyToBootGuid
+  gEfiEventExitBootServicesGuid
+  gEfiGlobalVariableGuid
+  gUefiShellFileGuid
+
+[Protocols]
+  gEfiAbsolutePointerProtocolGuid
+  gEfiGraphicsOutputProtocolGuid
+  gPlatformKeypadPollProtocolGuid
+
+[Depex]
+  gEfiAbsolutePointerProtocolGuid AND
+  gEfiGraphicsOutputProtocolGuid AND
+  gPlatformKeypadPollProtocolGuid

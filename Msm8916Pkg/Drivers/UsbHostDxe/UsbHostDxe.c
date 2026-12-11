@@ -13,7 +13,8 @@
  * bit-banged I2C bus GPIO 2/3).  EnableOtgVbus() follows Samsung's kernel
  * driver drivers/battery/max77849_charger.c (POWER_SUPPLY_PROP_ONLINE) and
  * drivers/extcon/extcon-max77849.c (PATH_USB_AP).  The boost is only turned
- * on when no external VBUS (PC, charger) is already present.
+ * on when the MUIC sees an OTG adapter (ID grounded) and no external VBUS
+ * (PC, charger) is present; a timer watches for adapters plugged in later.
  *
  * The controller itself is handed to EDK2's standard EhciDxe through
  * NonDiscoverablePciDeviceDxe, which is what makes USB keyboards work in
@@ -83,8 +84,10 @@
 /* MAX77849 MUIC (I2C address 0x25), see extcon-max77849.c */
 #define MAX77849_MUIC_ID           0x00
 #define MAX77849_MUIC_STATUS1      0x04
-#define MAX77849_MUIC_ADC          0x07
+#define   MAX77849_STATUS1_ADC_MASK 0x1F /* ID pin resistance */
 #define   MAX77849_ADC_GND         0x00 /* OTG adapter: ID pin grounded */
+#define   MAX77849_ADC_OPEN        0x1F /* nothing / plain cable or charger */
+#define MAX77849_MUIC_STATUS2      0x05
 #define MAX77849_MUIC_CTRL1        0x0C
 #define   MAX77849_CTRL1_MASK      0x3F /* COMN1SW | COMP2SW */
 #define   MAX77849_CTRL1_USB_AP    0x09 /* both switches = BIN_1 (USB AP) */
@@ -161,6 +164,18 @@
 #define   ULPI_OTG_DP_PULLDOWN     BIT1
 #define   ULPI_OTG_DM_PULLDOWN     BIT2
 #define ULPI_EXT_VENDOR_SPECIFIC   0x80
+
+/*
+ * Samsung's PHY tuning for this board: qcom,hsusb-otg-phy-init-seq in the
+ * stock T550XXU1CRG1 device trees (REV03/06/07 identical), <value reg> pairs.
+ * The PHY powers up with 44 63 0B 13 in these registers.
+ */
+STATIC CONST UINT8 mPhyInitSeq[][2] = {
+  { 0x80, 0x44 },
+  { 0x81, 0x6F },
+  { 0x82, 0x24 },
+  { 0x83, 0x13 },
+};
 /* Qualcomm vendor ULPI registers (downstream msm_hsusb_hw.h / phy-msm-usb.c) */
 #define ULPI_CHG_DET_CTRL          0x84 /* BC1.2 charger detection, SET +1, CLR +2 */
 #define ULPI_CHG_DET_CLR           0x86
@@ -173,6 +188,18 @@
 STATIC UINTN mOp;
 STATIC BOOLEAN mLpm;
 STATIC BOOLEAN mExternalVbus;
+
+/* MAX77849 I2C bus (charger and MUIC), set up once */
+STATIC GPIO_I2C_BUS mPmicBus;
+STATIC BOOLEAN      mPmicBusReady;
+STATIC BOOLEAN      mBoostOn;
+STATIC BOOLEAN      mCnfg00Saved;
+STATIC UINT8        mCnfg00Default;
+STATIC EFI_EVENT    mOtgMonitorEvent;
+STATIC UINT8        mLastAdc = 0xFF;
+STATIC BOOLEAN      mAdcHandled;
+
+#define OTG_MONITOR_100NS          (500 * 10000) /* 500 ms */
 
 STATIC BOOLEAN
 WaitClear (
@@ -436,7 +463,7 @@ DumpMuic (
   )
 {
   STATIC CONST UINT8 Regs[] = {
-    MAX77849_MUIC_ID, MAX77849_MUIC_STATUS1, MAX77849_MUIC_ADC,
+    MAX77849_MUIC_ID, MAX77849_MUIC_STATUS1, MAX77849_MUIC_STATUS2,
     MAX77849_MUIC_CTRL1, MAX77849_MUIC_CTRL2
   };
   UINT8 Val[ARRAY_SIZE(Regs)];
@@ -448,8 +475,77 @@ DumpMuic (
     }
   }
 
-  DEBUG((EFI_D_ERROR, "UsbHost: MUIC %a: id %02x status %02x adc %02x ctrl1 %02x ctrl2 %02x\n",
-         When, Val[0], Val[1], Val[2], Val[3], Val[4]));
+  DEBUG((EFI_D_ERROR, "UsbHost: MUIC %a: id %02x status1 %02x (adc %02x) status2 %02x ctrl1 %02x ctrl2 %02x\n",
+         When, Val[0], Val[1], Val[1] & MAX77849_STATUS1_ADC_MASK, Val[2], Val[3], Val[4]));
+}
+
+/*
+ * The charger (PcdOtgBoostI2cAddress) and the MUIC (PcdMuicI2cAddress) share
+ * one bit-banged bus on the T550 (GPIO 2/3, stock DT for REV03 and later).
+ */
+STATIC BOOLEAN
+PmicBusInit (
+  VOID
+  )
+{
+  if (mPmicBusReady) {
+    return TRUE;
+  }
+
+  if ((FixedPcdGet32(PcdOtgBoostI2cSdaGpio) == GPIO_NONE) ||
+      (FixedPcdGet32(PcdOtgBoostI2cSdaGpio) != FixedPcdGet32(PcdMuicI2cSdaGpio)) ||
+      (FixedPcdGet32(PcdOtgBoostI2cSclGpio) != FixedPcdGet32(PcdMuicI2cSclGpio))) {
+    DEBUG((EFI_D_ERROR, "UsbHost: no shared charger/MUIC I2C bus configured\n"));
+    return FALSE;
+  }
+
+  mPmicBus.SdaGpio      = FixedPcdGet32(PcdOtgBoostI2cSdaGpio);
+  mPmicBus.SclGpio      = FixedPcdGet32(PcdOtgBoostI2cSclGpio);
+  mPmicBus.HalfPeriodUs = 10;
+  GpioI2cInit(&mPmicBus);
+  MicroSecondDelay(100);
+
+  DEBUG((EFI_D_ERROR, "UsbHost: PMIC I2C on GPIO %u/%u, lines SDA=%u SCL=%u\n",
+         mPmicBus.SdaGpio, mPmicBus.SclGpio,
+         (UINT32)gGpioTlmm->Get(mPmicBus.SdaGpio), (UINT32)gGpioTlmm->Get(mPmicBus.SclGpio)));
+
+  mPmicBusReady = TRUE;
+  return TRUE;
+}
+
+STATIC EFI_STATUS
+ReadMuicAdc (
+  OUT UINT8  *Adc
+  )
+{
+  UINT8      Status1;
+  EFI_STATUS Status;
+
+  Status = I2cReadReg(&mPmicBus, FixedPcdGet8(PcdMuicI2cAddress),
+                      MAX77849_MUIC_STATUS1, &Status1);
+  if (!EFI_ERROR(Status)) {
+    *Adc = Status1 & MAX77849_STATUS1_ADC_MASK;
+  }
+
+  return Status;
+}
+
+STATIC EFI_STATUS
+ReadExternalVbus (
+  OUT BOOLEAN  *Present
+  )
+{
+  UINT8      ChgDtls;
+  EFI_STATUS Status;
+
+  Status = I2cReadReg(&mPmicBus, FixedPcdGet8(PcdOtgBoostI2cAddress),
+                      MAX77849_CHG_DTLS_00, &ChgDtls);
+  if (!EFI_ERROR(Status)) {
+    *Present = (BOOLEAN)(((ChgDtls & MAX77849_CHGIN_DTLS_MASK) >> 5) ==
+                         MAX77849_CHGIN_DTLS_VALID);
+  }
+
+  return Status;
 }
 
 /*
@@ -463,31 +559,143 @@ RouteMuicToUsb (
   VOID
   )
 {
-  GPIO_I2C_BUS Bus;
-  UINT8        Addr = FixedPcdGet8(PcdMuicI2cAddress);
-  EFI_STATUS   Status;
+  UINT8      Addr = FixedPcdGet8(PcdMuicI2cAddress);
+  EFI_STATUS Status;
 
-  if (FixedPcdGet32(PcdMuicI2cSdaGpio) == GPIO_NONE) {
+  if (!PmicBusInit()) {
     return;
   }
 
-  Bus.SdaGpio      = FixedPcdGet32(PcdMuicI2cSdaGpio);
-  Bus.SclGpio      = FixedPcdGet32(PcdMuicI2cSclGpio);
-  Bus.HalfPeriodUs = 10;
-  GpioI2cInit(&Bus);
+  DumpMuic(&mPmicBus, Addr, "before");
 
-  DumpMuic(&Bus, Addr, "before");
-
-  Status = I2cUpdateReg(&Bus, Addr, MAX77849_MUIC_CTRL1,
+  Status = I2cUpdateReg(&mPmicBus, Addr, MAX77849_MUIC_CTRL1,
                         MAX77849_CTRL1_MASK, MAX77849_CTRL1_USB_AP);
   if (!EFI_ERROR(Status)) {
-    Status = I2cUpdateReg(&Bus, Addr, MAX77849_MUIC_CTRL2,
+    Status = I2cUpdateReg(&mPmicBus, Addr, MAX77849_MUIC_CTRL2,
                           MAX77849_CTRL2_MASK, MAX77849_CTRL2_ON);
   }
   MicroSecondDelay(10000);
 
-  DumpMuic(&Bus, Addr, "after ");
+  DumpMuic(&mPmicBus, Addr, "after ");
   DEBUG((EFI_D_ERROR, "UsbHost: MUIC routed USB lines to SoC: %r\n", Status));
+}
+
+/*
+ * OTG boost on/off, max77849_charger.c (POWER_SUPPLY_PROP_ONLINE OTG):
+ * unlock, 1.2A limit, CNFG_00 = OTG | BOOST | DIS_MUIC_CTRL, 5.0V.
+ * Off restores the CNFG_00 bits that were there before.
+ */
+STATIC EFI_STATUS
+SetOtgBoost (
+  IN BOOLEAN  On
+  )
+{
+  UINT8      Addr = FixedPcdGet8(PcdOtgBoostI2cAddress);
+  UINT8      Cnfg00;
+  EFI_STATUS Status;
+
+  if (On == mBoostOn) {
+    return EFI_SUCCESS;
+  }
+
+  if (On) {
+    if (!mCnfg00Saved) {
+      Status = I2cReadReg(&mPmicBus, Addr, MAX77849_CHG_CNFG_00, &Cnfg00);
+      if (EFI_ERROR(Status)) {
+        return Status;
+      }
+      mCnfg00Default = Cnfg00 & MAX77849_CNFG00_MASK;
+      mCnfg00Saved   = TRUE;
+    }
+
+    Status = I2cWriteReg(&mPmicBus, Addr, MAX77849_CHG_CNFG_06, MAX77849_UNLOCK_CHARGER);
+    if (!EFI_ERROR(Status)) {
+      Status = I2cUpdateReg(&mPmicBus, Addr, MAX77849_CHG_CNFG_02,
+                            MAX77849_OTG_ILIM_MASK, MAX77849_OTG_ILIM_MASK);
+    }
+    if (!EFI_ERROR(Status)) {
+      Status = I2cUpdateReg(&mPmicBus, Addr, MAX77849_CHG_CNFG_00,
+                            MAX77849_CNFG00_MASK, MAX77849_CNFG00_OTG_ON);
+    }
+    if (!EFI_ERROR(Status)) {
+      Status = I2cWriteReg(&mPmicBus, Addr, MAX77849_CHG_CNFG_11, MAX77849_OTG_5V);
+    }
+    if (EFI_ERROR(Status)) {
+      DEBUG((EFI_D_ERROR, "UsbHost: enabling OTG boost failed: %r\n", Status));
+      return Status;
+    }
+
+    mBoostOn = TRUE;
+    DEBUG((EFI_D_ERROR, "UsbHost: OTG boost on (5.0V, 1.2A limit)\n"));
+  } else {
+    Status = I2cUpdateReg(&mPmicBus, Addr, MAX77849_CHG_CNFG_00, MAX77849_CNFG00_MASK,
+                          mCnfg00Saved ? mCnfg00Default : 0x05 /* CHG | BUCK */);
+    if (EFI_ERROR(Status)) {
+      DEBUG((EFI_D_ERROR, "UsbHost: disabling OTG boost failed: %r\n", Status));
+      return Status;
+    }
+
+    mBoostOn = FALSE;
+    DEBUG((EFI_D_ERROR, "UsbHost: OTG boost off (CNFG_00 bits %02x)\n",
+           mCnfg00Saved ? mCnfg00Default : 0x05));
+  }
+
+  return EFI_SUCCESS;
+}
+
+/*
+ * Runtime OTG detection.  The boot decision alone is not enough: the tablet
+ * is usually started with the PC cable (fastboot), and the OTG adapter is
+ * plugged in afterwards.  Every 500 ms read the MUIC ID ADC; an ADC of 0
+ * (ID grounded) that is seen twice in a row means an OTG adapter, anything
+ * else means no adapter.  While the boost is on, CHGIN reads our own 5V, so
+ * only the ADC decides when to switch it off.
+ */
+STATIC VOID
+EFIAPI
+OtgMonitorNotify (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  UINT8   Adc;
+  BOOLEAN Vbus = FALSE;
+
+  (VOID)Event;
+  (VOID)Context;
+
+  if (EFI_ERROR(ReadMuicAdc(&Adc))) {
+    return;
+  }
+
+  /* Act only on a value seen twice in a row (plug bounce) */
+  if (Adc != mLastAdc) {
+    mLastAdc    = Adc;
+    mAdcHandled = FALSE;
+    return;
+  }
+
+  if ((Adc == MAX77849_ADC_GND) && !mBoostOn) {
+    if (EFI_ERROR(ReadExternalVbus(&Vbus)) || Vbus) {
+      /* Powered OTG hub / Y-cable drives VBUS itself: only route D+/D- */
+      if (!mAdcHandled) {
+        DEBUG((EFI_D_ERROR, "UsbHost: OTG adapter with external VBUS, boost stays off\n"));
+        RouteMuicToUsb();
+        mAdcHandled = TRUE;
+      }
+      return;
+    }
+
+    DEBUG((EFI_D_ERROR, "UsbHost: OTG adapter attached (MUIC ADC %02x)\n", Adc));
+    if (!EFI_ERROR(SetOtgBoost(TRUE))) {
+      RouteMuicToUsb();
+    }
+  } else if ((Adc != MAX77849_ADC_GND) && mBoostOn) {
+    DEBUG((EFI_D_ERROR, "UsbHost: OTG adapter removed (MUIC ADC %02x)\n", Adc));
+    SetOtgBoost(FALSE);
+  }
+
+  mAdcHandled = TRUE;
 }
 
 STATIC VOID
@@ -495,79 +703,53 @@ EnableOtgVbus (
   VOID
   )
 {
-  GPIO_I2C_BUS Bus;
-  UINT8        ChgDtls;
-  EFI_STATUS   Status;
+  UINT8      Adc     = 0xFF;
+  BOOLEAN    Vbus    = FALSE;
+  EFI_STATUS AdcStatus;
+  EFI_STATUS VbusStatus;
+  EFI_STATUS Status;
 
-  if (FixedPcdGet32(PcdOtgBoostI2cSdaGpio) == GPIO_NONE) {
+  if (!PmicBusInit()) {
     return;
   }
 
-  Bus.SdaGpio      = FixedPcdGet32(PcdOtgBoostI2cSdaGpio);
-  Bus.SclGpio      = FixedPcdGet32(PcdOtgBoostI2cSclGpio);
-  Bus.HalfPeriodUs = 10;
+  AdcStatus  = ReadMuicAdc(&Adc);
+  VbusStatus = ReadExternalVbus(&Vbus);
+  DEBUG((EFI_D_ERROR, "UsbHost: MUIC ADC %02x (%r)%a, external VBUS %u (%r)\n",
+         Adc, AdcStatus,
+         EFI_ERROR(AdcStatus) ? "" :
+         (Adc == MAX77849_ADC_GND) ? " = OTG adapter" :
+         (Adc == MAX77849_ADC_OPEN) ? " = no adapter" : "",
+         Vbus, VbusStatus));
 
-  DEBUG((EFI_D_ERROR, "UsbHost: I2C pins before SetFunction SDA=%u SCL=%u\n",
-         (UINT32)gGpioTlmm->Get(Bus.SdaGpio), (UINT32)gGpioTlmm->Get(Bus.SclGpio)));
-
-  /* Switch pins to GPIO mode (function 0) before bit-banging */
-  gGpioTlmm->SetFunction(Bus.SdaGpio, 0);
-  gGpioTlmm->SetFunction(Bus.SclGpio, 0);
-  DEBUG((EFI_D_ERROR, "UsbHost: I2C pins after SetFunction SDA=%u SCL=%u\n",
-         (UINT32)gGpioTlmm->Get(Bus.SdaGpio), (UINT32)gGpioTlmm->Get(Bus.SclGpio)));
-
-  gGpioTlmm->SetDriveStrength(Bus.SdaGpio, 2);
-  gGpioTlmm->SetDriveStrength(Bus.SclGpio, 2);
-  gGpioTlmm->SetPull(Bus.SdaGpio, GPIO_PULL_NONE);
-  gGpioTlmm->SetPull(Bus.SclGpio, GPIO_PULL_NONE);
-  gGpioTlmm->DirectionInput(Bus.SdaGpio);
-  gGpioTlmm->DirectionInput(Bus.SclGpio);
-  MicroSecondDelay(100);
-  DEBUG((EFI_D_ERROR, "UsbHost: I2C pins SDA=%u SCL=%u (GPIO mode)\n",
-         (UINT32)gGpioTlmm->Get(Bus.SdaGpio), (UINT32)gGpioTlmm->Get(Bus.SclGpio)));
-
-  GpioI2cInit(&Bus);
-  MicroSecondDelay(100);
-  DEBUG((EFI_D_ERROR, "UsbHost: I2C pins after init SDA=%u SCL=%u\n",
-         (UINT32)gGpioTlmm->Get(Bus.SdaGpio), (UINT32)gGpioTlmm->Get(Bus.SclGpio)));
-
-  Status = I2cReadReg(&Bus, FixedPcdGet8(PcdOtgBoostI2cAddress),
-                      MAX77849_CHG_DTLS_00, &ChgDtls);
-  if (EFI_ERROR(Status)) {
-    DEBUG((EFI_D_ERROR, "UsbHost: MAX77849 charger not responding: %r\n", Status));
-  } else if (((ChgDtls & MAX77849_CHGIN_DTLS_MASK) >> 5) == MAX77849_CHGIN_DTLS_VALID) {
+  if (EFI_ERROR(VbusStatus)) {
+    DEBUG((EFI_D_ERROR, "UsbHost: MAX77849 charger not responding\n"));
+  } else if (Vbus) {
     /* Never fight a PC or charger that is already driving VBUS */
     DEBUG((EFI_D_ERROR, "UsbHost: external VBUS present, OTG boost stays off\n"));
     mExternalVbus = TRUE;
+  } else if (EFI_ERROR(AdcStatus) || (Adc == MAX77849_ADC_GND)) {
+    /* OTG adapter, or MUIC unreadable: behave as before and power the port */
+    if (!EFI_ERROR(SetOtgBoost(TRUE))) {
+      /* Give attached devices time to power on */
+      MicroSecondDelay(100000);
+    }
   } else {
-    /* Unlock charger registers, allow 1.2A, select OTG boost, set 5.0V */
-    Status = I2cWriteReg(&Bus, FixedPcdGet8(PcdOtgBoostI2cAddress),
-                         MAX77849_CHG_CNFG_06, MAX77849_UNLOCK_CHARGER);
-    if (!EFI_ERROR(Status)) {
-      Status = I2cUpdateReg(&Bus, FixedPcdGet8(PcdOtgBoostI2cAddress),
-                            MAX77849_CHG_CNFG_02, MAX77849_OTG_ILIM_MASK,
-                            MAX77849_OTG_ILIM_MASK);
-    }
-    if (!EFI_ERROR(Status)) {
-      Status = I2cUpdateReg(&Bus, FixedPcdGet8(PcdOtgBoostI2cAddress),
-                            MAX77849_CHG_CNFG_00, MAX77849_CNFG00_MASK,
-                            MAX77849_CNFG00_OTG_ON);
-    }
-    if (!EFI_ERROR(Status)) {
-      Status = I2cWriteReg(&Bus, FixedPcdGet8(PcdOtgBoostI2cAddress),
-                           MAX77849_CHG_CNFG_11, MAX77849_OTG_5V);
-    }
-    if (EFI_ERROR(Status)) {
-      DEBUG((EFI_D_ERROR, "UsbHost: enabling OTG boost failed: %r\n", Status));
-      return;
-    }
-
-    /* Give the boost time to come up and attached devices time to power on */
-    MicroSecondDelay(100000);
-    DEBUG((EFI_D_ERROR, "UsbHost: OTG boost on (5.0V, 1.2A limit)\n"));
+    DEBUG((EFI_D_ERROR, "UsbHost: no OTG adapter yet, boost off until one is plugged in\n"));
   }
 
   RouteMuicToUsb();
+
+  if (!EFI_ERROR(AdcStatus)) {
+    mLastAdc    = Adc;
+    mAdcHandled = TRUE;    // boot state handled
+    Status = gBS->CreateEvent(EVT_TIMER | EVT_NOTIFY_SIGNAL, TPL_CALLBACK,
+                              OtgMonitorNotify, NULL, &mOtgMonitorEvent);
+    if (!EFI_ERROR(Status)) {
+      Status = gBS->SetTimer(mOtgMonitorEvent, TimerPeriodic, OTG_MONITOR_100NS);
+    }
+    DEBUG((EFI_D_ERROR, "UsbHost: OTG hot-plug monitor: %r\n", Status));
+  }
 }
 
 STATIC VOID
@@ -597,6 +779,22 @@ STATIC EFI_STATUS
 ResetAndConfigure (
   IN BOOLEAN  Lpm
   );
+
+/*
+ * Samsung's PHY tuning.  A controller reset also resets the ULPI PHY, so
+ * this runs after every reset (here and in the EhciDxe init callback).
+ */
+STATIC VOID
+UlpiApplyTuning (
+  VOID
+  )
+{
+  UINTN Index;
+
+  for (Index = 0; Index < ARRAY_SIZE(mPhyInitSeq); Index++) {
+    UlpiWrite(mPhyInitSeq[Index][0], mPhyInitSeq[Index][1]);
+  }
+}
 
 /*
  * Diagnostic build only (PcdUsbHostSelfTest): show whether the PHY and the
@@ -803,6 +1001,8 @@ ResetAndConfigure (
   MmioOr32(USB_GENCONFIG_2, GENCONFIG_2_SESS_VLD_CTRL_EN);
   MmioOr32(mOp + OP_USBCMD, USBCMD_SESS_VLD_CTRL);
 
+  UlpiApplyTuning();
+
   /*
    * ULPI FUNC_CTRL powers up with the device-side 1.5k D+ pull-up
    * (TermSelect).  A host must clear it and leave only the 15k pull-downs,
@@ -824,7 +1024,7 @@ ResetAndConfigure (
   }
   MmioOr32(mOp + OP_PORTSC, PORTSC_PP);
 
-  DEBUG((EFI_D_ERROR, "UsbHost: PHY_CTRL %08x, ULPI tuning %02x %02x %02x %02x\n",
+  DEBUG((EFI_D_ERROR, "UsbHost: PHY_CTRL %08x, ULPI tuning %02x %02x %02x %02x (want 44 6f 24 13)\n",
          MmioRead32(USB_HS_PHY_CTRL), UlpiRead(0x80), UlpiRead(0x81), UlpiRead(0x82), UlpiRead(0x83)));
 
   return EFI_SUCCESS;
@@ -893,6 +1093,7 @@ EhciChipIdeaInit (
   MmioOr32(mOp + OP_USBCMD, USBCMD_SESS_VLD_CTRL);
   UlpiWrite(ULPI_FUNC_CTRL_CLR, ULPI_FUNC_TERMSELECT);
   UlpiWrite(ULPI_FUNC_CTRL_SET, ULPI_FUNC_SUSPENDM);
+  UlpiApplyTuning();
 
   return EFI_SUCCESS;
 }

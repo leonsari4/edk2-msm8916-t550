@@ -21,7 +21,9 @@ BOOLEAN        m_Initialized = FALSE;
 
 UINTN gWidth = FixedPcdGet32(PcdMipiFrameBufferWidth);
 // Reserve half screen for output
-UINTN gHeight = FixedPcdGet32(PcdMipiFrameBufferHeight);
+// The bottom PcdTouchKeyboardHeight lines belong to the on-screen keyboard.
+UINTN gHeight = FixedPcdGet32(PcdMipiFrameBufferHeight) -
+                FixedPcdGet32(PcdTouchKeyboardHeight);
 UINTN gBpp    = FixedPcdGet32(PcdMipiFrameBufferPixelBpp);
 UINTN gFrameBufferMemRegion = FixedPcdGet32(PcdMipiFrameBufferAddress);
 UINTN delay   = 50000;
