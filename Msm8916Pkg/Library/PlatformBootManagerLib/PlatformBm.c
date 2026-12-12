@@ -26,6 +26,7 @@
 #include <Library/UefiBootManagerLib.h>
 #include <Library/UefiLib.h>
 #include <Library/UefiRuntimeServicesTableLib.h>
+#include <Protocol/AbsolutePointer.h>
 #include <Protocol/BlockIo.h>
 #include <Protocol/DevicePath.h>
 #include <Protocol/EsrtManagement.h>
@@ -1368,6 +1369,44 @@ VOID EFIAPI PlatformBootManagerWaitCallback(UINT16 TimeoutRemain)
                                        (VOID **)&KeypadPoll)) &&
         (KeypadPoll != NULL) && (KeypadPoll->PollPmicKeys != NULL)) {
       KeypadPoll->PollPmicKeys();
+    }
+
+    //
+    // Touchscreen: a tap anywhere during the countdown opens the boot menu
+    // (sent as Down, one of the boot-menu hot keys).  Nothing else reads the
+    // touch panel before a UI application starts.  Touches queued before the
+    // countdown are drained on its first tick so they cannot trigger it.
+    //
+    {
+      STATIC BOOLEAN                 TouchSent = FALSE;
+      EFI_ABSOLUTE_POINTER_PROTOCOL *Pointer   = NULL;
+      EFI_ABSOLUTE_POINTER_STATE     State;
+      BOOLEAN                        Touched   = FALSE;
+      UINTN                          Reads;
+
+      if (!TouchSent &&
+          !EFI_ERROR(gBS->LocateProtocol(&gEfiAbsolutePointerProtocolGuid,
+                                         NULL, (VOID **)&Pointer)) &&
+          (Pointer != NULL)) {
+        for (Reads = 0; Reads < 8; Reads++) {
+          if (EFI_ERROR(Pointer->GetState(Pointer, &State))) {
+            break;
+          }
+          if ((State.ActiveButtons & EFI_ABSP_TouchActive) != 0) {
+            Touched = TRUE;
+          }
+        }
+        if (Touched && (TimeoutRemain < Timeout) && (KeypadPoll != NULL) &&
+            (KeypadPoll->InjectKey != NULL)) {
+          EFI_KEY_DATA KeyData;
+
+          ZeroMem(&KeyData, sizeof(KeyData));
+          KeyData.Key.ScanCode = SCAN_DOWN;
+          TouchSent = TRUE;
+          DEBUG((DEBUG_ERROR, "PlatformBm: touch during countdown -> boot menu\n"));
+          KeypadPoll->InjectKey(&KeyData);
+        }
+      }
     }
   }
 

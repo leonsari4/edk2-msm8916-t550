@@ -83,6 +83,7 @@
   gUefiShellFileGuid
 
 [Protocols]
+  gEfiAbsolutePointerProtocolGuid
   gEdkiiNonDiscoverableDeviceProtocolGuid
   gEfiBlockIoProtocolGuid
   gEfiDevicePathProtocolGuid

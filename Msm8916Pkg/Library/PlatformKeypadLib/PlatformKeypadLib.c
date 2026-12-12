@@ -43,6 +43,8 @@
 #define PON_REV2                0x801
 #define PON_INT_RT_STS          0x810
 #define PON_INT_SET_TYPE        0x811
+#define PON_INT_POLARITY_HIGH   0x812
+#define PON_INT_POLARITY_LOW    0x813
 #define PON_INT_LATCHED_CLR     0x814
 #define PON_INT_EN_SET          0x815
 #define PON_INT_LATCHED_STS     0x818
@@ -112,6 +114,7 @@ typedef struct {
   UINTN                              PmicPollCount;
   BOOLEAN                            Previous[KEY_INDEX_COUNT];
   BOOLEAN                            Raw[KEY_INDEX_COUNT];
+  BOOLEAN                            SawPress[KEY_INDEX_COUNT];
   UINTN                              Stable[KEY_INDEX_COUNT];
   UINT64                             PressStartNs[KEY_INDEX_COUNT];
   UINT64                             LastGpioPollNs;
@@ -128,6 +131,10 @@ EFI_STATUS EFIAPI PlatformKeypadInjectKey(IN CONST EFI_KEY_DATA *KeyData);
 STATIC PLATFORM_KEYPAD_DEV *mKeypadDev = NULL;
 STATIC UINTN                mReadKeyLogCount = 0;
 STATIC UINTN                mDeliveredLogCount = 0;
+STATIC UINTN                mButtonLogCount = 0;
+STATIC CONST CHAR8         *mKeyName[KEY_INDEX_COUNT] = {
+  "Vol+", "Home", "Vol-", "Power"
+};
 
 STATIC CONST PLATFORM_KEYPAD_POLL_PROTOCOL mKeypadPollProtocol = {
   PlatformKeypadStartPoll,
@@ -304,7 +311,12 @@ PollKeyLongPress (
 
   if (Level && !Dev->Previous[Index]) {
     Dev->Previous[Index] = TRUE;
+    Dev->SawPress[Index] = TRUE;
     Dev->PressStartNs[Index] = NowNs;
+    if (mButtonLogCount < 16) {
+      mButtonLogCount++;
+      DEBUG((DEBUG_ERROR, "PlatformKeypad: %a pressed\n", mKeyName[Index]));
+    }
     return;
   }
 
@@ -417,6 +429,20 @@ ConfigurePmicKeys (
 
   Dev->Pmic->pm8x41_reg_write(
       PON_PULL_CTL, (UINT8)(Pull | PON_PULL_KPDPWR | PON_PULL_RESIN));
+  //
+  // Latch Power/Vol- on the press edge only (was level, which latched the
+  // released state permanently: latched=03).  Other PON bits are untouched.
+  //
+  Dev->Pmic->pm8x41_reg_write(PON_INT_SET_TYPE,
+                              (UINT8)(SetType | PON_KPDPWR_ON | PON_RESIN_ON));
+  Dev->Pmic->pm8x41_reg_write(
+      PON_INT_POLARITY_HIGH,
+      (UINT8)(Dev->Pmic->pm8x41_reg_read(PON_INT_POLARITY_HIGH) |
+              PON_KPDPWR_ON | PON_RESIN_ON));
+  Dev->Pmic->pm8x41_reg_write(
+      PON_INT_POLARITY_LOW,
+      (UINT8)(Dev->Pmic->pm8x41_reg_read(PON_INT_POLARITY_LOW) &
+              ~(PON_KPDPWR_ON | PON_RESIN_ON)));
   Dev->Pmic->pm8x41_reg_write(PON_INT_LATCHED_CLR, 0xFF);
   Dev->Pmic->pm8x41_reg_write(PON_INT_EN_SET,
                               (UINT8)(PON_KPDPWR_ON | PON_RESIN_ON));
@@ -427,12 +453,54 @@ ConfigurePmicKeys (
   Latched = Dev->Pmic->pm8x41_reg_read(PON_INT_LATCHED_STS);
   DEBUG((DEBUG_ERROR,
          "PlatformKeypad: PON configured pull=%02x rt=%02x en=%02x "
-         "latched=%02x\n",
-         Pull, RtSts, Enable, Latched));
+         "latched=%02x type=%02x pol_hi=%02x pol_lo=%02x\n",
+         Pull, RtSts, Enable, Latched,
+         Dev->Pmic->pm8x41_reg_read(PON_INT_SET_TYPE),
+         Dev->Pmic->pm8x41_reg_read(PON_INT_POLARITY_HIGH),
+         Dev->Pmic->pm8x41_reg_read(PON_INT_POLARITY_LOW)));
 
   Dev->PmicLastRtSts   = RtSts;
   Dev->PmicLastLatched = Latched;
   Dev->PmicKeysEnabled = TRUE;
+}
+
+//
+// A PMIC key press is also latched by the PON interrupt block (rising edge,
+// set up in ConfigurePmicKeys).  If the level poll never saw a press that the
+// latch caught (a tap shorter than the debounce, or polls that were delayed),
+// deliver it as a tap once the key reads released again.
+//
+STATIC
+VOID
+PmicLatchedTap (
+  IN PLATFORM_KEYPAD_DEV *Dev,
+  IN UINTN                Index,
+  IN UINT8                Bit,
+  IN UINT8                RtSts,
+  IN UINT8                Latched,
+  IN UINT16               TapScan,
+  IN CHAR16               TapChar
+  )
+{
+  EFI_KEY_DATA  KeyData;
+
+  if (((Latched & Bit) == 0) || ((RtSts & Bit) != 0) ||
+      Dev->Previous[Index] || Dev->Raw[Index] || (Dev->Stable[Index] < 3)) {
+    return;
+  }
+  Dev->Pmic->pm8x41_reg_write(PON_INT_LATCHED_CLR, Bit);
+  if (Dev->SawPress[Index]) {
+    Dev->SawPress[Index] = FALSE;
+    return;
+  }
+  if (mButtonLogCount < 16) {
+    mButtonLogCount++;
+    DEBUG((DEBUG_ERROR, "PlatformKeypad: %a tap (latched)\n", mKeyName[Index]));
+  }
+  SetMem(&KeyData, sizeof(KeyData), 0);
+  KeyData.Key.ScanCode    = TapScan;
+  KeyData.Key.UnicodeChar = TapChar;
+  PushKey(Dev, &KeyData);
 }
 
 STATIC
@@ -470,6 +538,10 @@ PollPmicButtons (
            RtSts, Latched));
   }
   Dev->PmicPollCount++;
+  if ((Dev->PmicPollCount == 50) || (Dev->PmicPollCount == 500)) {
+    DEBUG((DEBUG_ERROR, "PlatformKeypad: PMIC poll %u alive rt=%02x latched=%02x\n",
+           Dev->PmicPollCount, RtSts, Latched));
+  }
   if ((RtSts != Dev->PmicLastRtSts) ||
       (Latched != Dev->PmicLastLatched)) {
     DEBUG((DEBUG_ERROR,
@@ -484,6 +556,10 @@ PollPmicButtons (
                    CHAR_CARRIAGE_RETURN, SCAN_ESC, CHAR_NULL);
   PollKeyLongPress(Dev, KEY_INDEX_VOL_DOWN, (RtSts & PON_RESIN_ON) != 0, Now,
                    SCAN_DOWN, CHAR_NULL, SCAN_UP, CHAR_NULL);
+  PmicLatchedTap(Dev, KEY_INDEX_POWER, PON_KPDPWR_ON, RtSts, Latched,
+                 SCAN_NULL, CHAR_CARRIAGE_RETURN);
+  PmicLatchedTap(Dev, KEY_INDEX_VOL_DOWN, PON_RESIN_ON, RtSts, Latched,
+                 SCAN_DOWN, CHAR_NULL);
   Dev->Polling = FALSE;
 }
 

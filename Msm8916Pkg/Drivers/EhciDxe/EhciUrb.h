@@ -84,7 +84,13 @@ typedef struct _URB      URB;
 // are required to be 32 bytes aligned. Don't add members
 // to the head of the associated software strucuture.
 //
-#pragma pack(1)
+//
+// Natural (4-byte) alignment, not pack(1): every field is a UINT32 so the
+// layout is identical, but pack(1) told the compiler these may sit at any
+// address.  They live in uncached (ARM Device) memory, where the merged
+// 8/16-byte stores GCC then emitted (stp xzr, xzr at QH+0x1C) take an
+// alignment fault.
+//
 typedef struct {
   UINT32    NextQtd;
   UINT32    AltNext;
@@ -140,7 +146,9 @@ typedef struct {
   UINT32    Page[5];
   UINT32    PageHigh[5];
 } QH_HW;
-#pragma pack()
+
+STATIC_ASSERT (sizeof (QTD_HW) == 13 * sizeof (UINT32), "QTD_HW layout");
+STATIC_ASSERT (sizeof (QH_HW) == 17 * sizeof (UINT32), "QH_HW layout");
 
 //
 // Endpoint address and its capabilities

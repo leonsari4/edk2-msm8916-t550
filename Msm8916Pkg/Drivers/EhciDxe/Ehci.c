@@ -363,7 +363,26 @@ EhcGetRootHubPortStatus (
   // high speed. The USB bus driver should retrieve the actual
   // port speed after reset.
   //
-  if (EHC_BIT_IS_SET (State, PORTSC_LINESTATE_K)) {
+  // ChipIdea (TDI) controllers have an integrated transaction translator and
+  // no companion controller: full- and low-speed devices stay on the port and
+  // the port enables after reset for every speed.  The negotiated speed is in
+  // PORTSC[27:26] (PSPD: 0 full, 1 low, 2 high), as Linux ehci_port_speed()
+  // reads it.  Reporting such a port as high speed made low-speed keyboards
+  // fail SET_ADDRESS.
+  //
+  if (FixedPcdGetBool (PcdUsbEhciChipIdeaQuirk) &&
+      EHC_BIT_IS_SET (State, PORTSC_ENABLED)) {
+    switch ((State >> 26) & 0x3) {
+      case 1:
+        PortStatus->PortStatus |= USB_PORT_STAT_LOW_SPEED;
+        break;
+      case 2:
+        PortStatus->PortStatus |= USB_PORT_STAT_HIGH_SPEED;
+        break;
+      default:
+        break;    // full speed: no speed bit
+    }
+  } else if (EHC_BIT_IS_SET (State, PORTSC_LINESTATE_K)) {
     PortStatus->PortStatus |= USB_PORT_STAT_LOW_SPEED;
   } else if (EHC_BIT_IS_SET (State, PORTSC_ENABLED)) {
     PortStatus->PortStatus |= USB_PORT_STAT_HIGH_SPEED;

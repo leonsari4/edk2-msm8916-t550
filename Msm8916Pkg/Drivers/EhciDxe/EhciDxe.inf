@@ -86,5 +86,12 @@
 # EVENT_TYPE_PERIODIC_TIMER       ## CONSUMES
 #
 
+[BuildOptions.AARCH64]
+  # QH/QTD live in uncached (ARM Device) memory, which faults on any access
+  # not aligned to its size.  Never let GCC widen or misalign accesses, and
+  # never turn field-clearing loops into memset() (the AArch64 memset uses
+  # unaligned stores).
+  GCC:*_*_*_CC_FLAGS = -mstrict-align -fno-tree-loop-distribute-patterns
+
 [UserExtensions.TianoCore."ExtraFiles"]
   EhciDxeExtra.uni
