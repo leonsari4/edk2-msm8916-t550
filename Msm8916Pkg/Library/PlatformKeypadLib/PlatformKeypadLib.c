@@ -20,6 +20,13 @@
 #define PLATFORM_KEYPAD_POLL_MS     20
 #define PLATFORM_KEYPAD_POLL_100NS  ((UINT64)PLATFORM_KEYPAD_POLL_MS * 10000ULL)
 #define PLATFORM_KEYPAD_LONG_PRESS_MS  600
+//
+// Polls closer together than this are skipped.  The buttons are also polled
+// from ReadKeyStroke and from the WaitForKey notify functions, so input keeps
+// working when no timer interrupt is delivered (a failed ExitBootServices
+// leaves the DXE timer disabled while the OS loader keeps reading keys).
+//
+#define PLATFORM_KEYPAD_MIN_POLL_NS  ((UINT64)PLATFORM_KEYPAD_POLL_MS * 1000000ULL / 2)
 #define PLATFORM_KEYPAD_COOLDOWN    5  /* polls, ~100ms */
 
 #define KEY_INDEX_VOL_UP    0
@@ -106,7 +113,9 @@ typedef struct {
   BOOLEAN                            Previous[KEY_INDEX_COUNT];
   BOOLEAN                            Raw[KEY_INDEX_COUNT];
   UINTN                              Stable[KEY_INDEX_COUNT];
-  UINTN                              PressStart[KEY_INDEX_COUNT];
+  UINT64                             PressStartNs[KEY_INDEX_COUNT];
+  UINT64                             LastGpioPollNs;
+  UINT64                             LastPmicPollNs;
   UINTN                              PollCount;
   BOOLEAN                            GpioConfigured;
   BOOLEAN                            Polling;
@@ -240,19 +249,47 @@ ConfigureButtons (
 }
 
 STATIC
+UINT64
+KeypadNowNs (
+  VOID
+  )
+{
+  return GetTimeInNanoSecond (GetPerformanceCounter ());
+}
+
+//
+// TRUE when at least PLATFORM_KEYPAD_MIN_POLL_NS passed since *Last (and
+// records Now).  Keeps debounce and hold timing independent of who polls.
+//
+STATIC
+BOOLEAN
+KeypadPollDue (
+  IN OUT UINT64  *Last,
+  IN     UINT64  Now
+  )
+{
+  if ((*Last != 0) && (Now >= *Last) &&
+      ((Now - *Last) < PLATFORM_KEYPAD_MIN_POLL_NS)) {
+    return FALSE;
+  }
+  *Last = Now;
+  return TRUE;
+}
+
+STATIC
 VOID
 PollKeyLongPress (
   IN PLATFORM_KEYPAD_DEV *Dev,
   IN UINTN                Index,
   IN BOOLEAN              Level,
+  IN UINT64               NowNs,
   IN UINT16               ShortScan,
   IN CHAR16               ShortChar,
   IN UINT16               LongScan,
   IN CHAR16               LongChar
   )
 {
-  UINTN  HeldPolls;
-  UINTN  Threshold;
+  UINT64       HeldNs;
   EFI_KEY_DATA KeyData;
 
   if (Level != Dev->Raw[Index]) {
@@ -267,17 +304,16 @@ PollKeyLongPress (
 
   if (Level && !Dev->Previous[Index]) {
     Dev->Previous[Index] = TRUE;
-    Dev->PressStart[Index] = Dev->PollCount;
+    Dev->PressStartNs[Index] = NowNs;
     return;
   }
 
   if (!Level && Dev->Previous[Index]) {
     Dev->Previous[Index] = FALSE;
-    HeldPolls = Dev->PollCount - Dev->PressStart[Index];
-    Threshold = PLATFORM_KEYPAD_LONG_PRESS_MS / PLATFORM_KEYPAD_POLL_MS;
+    HeldNs = NowNs - Dev->PressStartNs[Index];
 
     SetMem(&KeyData, sizeof(KeyData), 0);
-    if (HeldPolls >= Threshold) {
+    if (HeldNs >= (UINT64)PLATFORM_KEYPAD_LONG_PRESS_MS * 1000000ULL) {
       KeyData.Key.ScanCode    = LongScan;
       KeyData.Key.UnicodeChar = LongChar;
     } else {
@@ -294,7 +330,13 @@ PollButtons (
   IN PLATFORM_KEYPAD_DEV *Dev
   )
 {
+  UINT64  Now;
+
   if (Dev->Polling) {
+    return;
+  }
+  Now = KeypadNowNs ();
+  if (!KeypadPollDue (&Dev->LastGpioPollNs, Now)) {
     return;
   }
   Dev->Polling = TRUE;
@@ -311,12 +353,12 @@ PollButtons (
 
   // Vol+: tap = Down, hold = Up (Vol- is not readable on T550).
   PollKeyLongPress(Dev, KEY_INDEX_VOL_UP,
-                   (Dev->Gpio->Get(107) == 0),
+                   (Dev->Gpio->Get(107) == 0), Now,
                    SCAN_DOWN, CHAR_NULL,
                    SCAN_UP, CHAR_NULL);
   // Home: tap = Enter, hold = Esc/Back.
   PollKeyLongPress(Dev, KEY_INDEX_HOME,
-                   (Dev->Gpio->Get(109) == 0),
+                   (Dev->Gpio->Get(109) == 0), Now,
                    SCAN_NULL, CHAR_CARRIAGE_RETURN,
                    SCAN_ESC, CHAR_NULL);
 
@@ -399,10 +441,15 @@ PollPmicButtons (
   IN PLATFORM_KEYPAD_DEV *Dev
   )
 {
-  UINT8 RtSts;
-  UINT8 Latched;
+  UINT8  RtSts;
+  UINT8  Latched;
+  UINT64 Now;
 
   if (Dev->Polling) {
+    return;
+  }
+  Now = KeypadNowNs ();
+  if (!KeypadPollDue (&Dev->LastPmicPollNs, Now)) {
     return;
   }
   Dev->Polling = TRUE;
@@ -433,9 +480,9 @@ PollPmicButtons (
   }
 
   // Power: tap = Enter, hold = Esc. Vol-Down: tap = Down, hold = Up.
-  PollKeyLongPress(Dev, KEY_INDEX_POWER, (RtSts & PON_KPDPWR_ON) != 0, SCAN_NULL,
+  PollKeyLongPress(Dev, KEY_INDEX_POWER, (RtSts & PON_KPDPWR_ON) != 0, Now, SCAN_NULL,
                    CHAR_CARRIAGE_RETURN, SCAN_ESC, CHAR_NULL);
-  PollKeyLongPress(Dev, KEY_INDEX_VOL_DOWN, (RtSts & PON_RESIN_ON) != 0,
+  PollKeyLongPress(Dev, KEY_INDEX_VOL_DOWN, (RtSts & PON_RESIN_ON) != 0, Now,
                    SCAN_DOWN, CHAR_NULL, SCAN_UP, CHAR_NULL);
   Dev->Polling = FALSE;
 }
@@ -516,14 +563,45 @@ StartPollTimer (
   return EFI_SUCCESS;
 }
 
+//
+// Poll every button source the caller may touch from its TPL.  PMIC keys are
+// only read once ConfigurePmicKeys() succeeded at TPL_APPLICATION (from
+// StartPoll); locating protocols from a raised TPL is avoided.
+//
+STATIC
+VOID
+KeypadSelfPoll (
+  IN PLATFORM_KEYPAD_DEV *Dev
+  )
+{
+  PollButtons(Dev);
+  if (Dev->PmicKeysEnabled && (Dev->Pmic != NULL)) {
+    PollPmicButtons(Dev);
+  }
+}
+
+//
+// EVT_NOTIFY_WAIT notify for WaitForKey(Ex): runs from CheckEvent() and
+// WaitForEvent(), so waiting for a key polls the buttons even when timer
+// events are not being dispatched.
+//
 STATIC
 VOID
 EFIAPI
-EmptyNotify (
+KeypadWaitNotify (
   IN EFI_EVENT Event,
   IN VOID      *Context
   )
 {
+  PLATFORM_KEYPAD_DEV *Dev = (PLATFORM_KEYPAD_DEV *)Context;
+
+  if (Dev == NULL) {
+    return;
+  }
+  KeypadSelfPoll(Dev);
+  if (!IsQueueEmpty(Dev)) {
+    gBS->SignalEvent(Event);
+  }
 }
 
 STATIC
@@ -572,7 +650,7 @@ PlatformKeypadReadKeyStrokeEx (
     DEBUG((DEBUG_ERROR, "PlatformKeypad: ReadKeyStrokeEx raise done\n"));
     DEBUG((DEBUG_ERROR, "PlatformKeypad: ReadKeyStrokeEx poll enter\n"));
   }
-  PollButtons(Dev);
+  KeypadSelfPoll(Dev);
   if (mReadKeyLogCount <= 3) {
     DEBUG((DEBUG_ERROR, "PlatformKeypad: ReadKeyStrokeEx poll done\n"));
   }
@@ -751,13 +829,13 @@ PlatformKeypadInstall (
   // with CheckEvent(); CheckEvent rejects EVT_NOTIFY_SIGNAL events, which
   // silently kept the keypad out of the aggregated console input.
   //
-  Status = gBS->CreateEvent(EVT_NOTIFY_WAIT, TPL_CALLBACK, EmptyNotify, NULL,
-                            &mKeypadDev->WaitForKey);
+  Status = gBS->CreateEvent(EVT_NOTIFY_WAIT, TPL_CALLBACK, KeypadWaitNotify,
+                            mKeypadDev, &mKeypadDev->WaitForKey);
   if (EFI_ERROR(Status)) {
     goto Error;
   }
-  Status = gBS->CreateEvent(EVT_NOTIFY_WAIT, TPL_CALLBACK, EmptyNotify, NULL,
-                            &mKeypadDev->WaitForKeyEx);
+  Status = gBS->CreateEvent(EVT_NOTIFY_WAIT, TPL_CALLBACK, KeypadWaitNotify,
+                            mKeypadDev, &mKeypadDev->WaitForKeyEx);
   if (EFI_ERROR(Status)) {
     goto Error;
   }
