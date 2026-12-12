@@ -160,6 +160,14 @@
 
   gEfiMdeModulePkgTokenSpaceGuid.PcdFirmwareVersionString|L"Alpha"
 
+  #
+  # Setup menu highlight: white on cyan instead of the default light gray on
+  # black, which is also the key-help and plain console colour.  The touch
+  # keyboard finds the selected menu row by this attribute (tap to select).
+  #
+  gEfiMdeModulePkgTokenSpaceGuid.PcdBrowserFieldTextHighlightColor|0x0F
+  gEfiMdeModulePkgTokenSpaceGuid.PcdBrowserFieldBackgroundHighlightColor|0x30
+
   gArmTokenSpaceGuid.PcdSystemMemoryBase|0x80000000
   gArmTokenSpaceGuid.PcdSystemMemorySize|0x60000000
 

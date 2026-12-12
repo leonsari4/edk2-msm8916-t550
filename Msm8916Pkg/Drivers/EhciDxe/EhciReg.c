@@ -115,18 +115,25 @@ EhcChipIdeaPostReset (
   MmioAnd32 (Op + 0x44, (UINT32)~(CI_PORTSC_PHCD | CI_PORTSC_SUSPEND));
   MmioOr32 (Op + 0x44, BIT12);
 
+  /*
+   * TTCTRL.TTHA: QHs with this hub address go to the integrated TT.  Root
+   * port devices use hub address 0 (EhcCreateQh), so keep it 0.
+   */
+  MmioAnd32 (Op + 0x1C, (UINT32)~(0x7FU << 24));
+
   /* Clear stale status bits before the schedules are enabled. */
   MmioWrite32 (Op + 0x04, CI_USBSTS_INT_MASK);
 
   DEBUG ((
     DEBUG_ERROR,
-    "EhcChipIdea: cap=%08x op=%08x mode=%08x cmd=%08x portsc=%08x sts=%08x\n",
+    "EhcChipIdea: cap=%08x op=%08x mode=%08x cmd=%08x portsc=%08x sts=%08x ttctrl=%08x\n",
     (UINT32)Cap,
     (UINT32)Op,
     MmioRead32 (Op + ModeOffset),
     MmioRead32 (Op),
     MmioRead32 (Op + 0x44),
-    MmioRead32 (Op + 0x04)
+    MmioRead32 (Op + 0x04),
+    MmioRead32 (Op + 0x1C)
     ));
 }
 

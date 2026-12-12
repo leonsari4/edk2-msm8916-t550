@@ -23,6 +23,7 @@
 #include <Library/DebugLib.h>
 #include <Library/DevicePathLib.h>
 #include <Library/MemoryAllocationLib.h>
+#include <Library/PcdLib.h>
 #include <Library/PlatformKeypadLib.h>
 #include <Library/PrintLib.h>
 #include <Library/UefiBootServicesTableLib.h>
@@ -36,6 +37,7 @@
 #include <Protocol/GraphicsOutput.h>
 #include <Protocol/LoadedImage.h>
 #include <Protocol/SimpleTextInEx.h>
+#include <Protocol/SimpleTextOut.h>
 
 //
 // The header defines a global font table; FrameBufferSerialPortLib (linked
@@ -214,6 +216,43 @@ STATIC INTN     mPressedRow = -1;
 STATIC INTN     mPressedCol = -1;
 STATIC UINTN    mHoldPolls;
 STATIC UINTN    mRefreshPolls;
+STATIC UINTN    mTapLogs;
+
+//
+// Tap to select in the setup menu (UiApp / display engine).
+//
+// The display engine draws the selected item with the highlight attribute
+// (PcdBrowserField*HighlightColor, white on cyan on this platform; pick
+// lists use white on cyan too).  The console output is hooked to keep a
+// shadow of the attribute of every text cell, so a tap can be compared with
+// the highlighted row: a tap on it sends Enter, a tap on another row sends
+// Up/Down one at a time until the highlight arrives there.
+//
+#define SHADOW_COLS           128
+#define SHADOW_ROWS           64
+#define NAV_MAX_STEPS         48
+#define NAV_IDLE_POLLS        20              /* 500 ms without a redraw */
+#define NAV_SETTLE_POLLS      2               /* 50 ms without a new highlight */
+
+STATIC EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL  *mConOut;
+STATIC EFI_TEXT_STRING                  mOrgOutputString;
+STATIC EFI_TEXT_CLEAR_SCREEN            mOrgClearScreen;
+STATIC EFI_TEXT_SET_MODE                mOrgSetMode;
+STATIC UINT8                            mShadow[SHADOW_ROWS][SHADOW_COLS];
+STATIC UINTN                            mShadowCols;
+STATIC UINTN                            mShadowRows;
+STATIC UINT8                            mHlAttr;
+STATIC volatile UINTN                   mHlSeq;      // highlight writes so far
+STATIC volatile UINTN                   mLastHlRow;  // row of the latest one
+
+STATIC INTN     mNavTarget = -1;
+STATIC UINT16   mNavScan;
+STATIC UINTN    mNavSentSeq;
+STATIC UINTN    mNavSeenSeq;
+STATIC UINTN    mNavSettle;
+STATIC UINTN    mNavIdle;
+STATIC UINTN    mNavSteps;
+STATIC UINTN    mNavLastTop;
 
 STATIC
 VOID
@@ -570,6 +609,461 @@ PressKey (
   return Repeat;
 }
 
+/**
+  Console geometry of the current text mode, clamped to the shadow size.
+**/
+STATIC
+VOID
+ShadowReset (
+  IN EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL  *This
+  )
+{
+  UINTN  Cols = 0;
+  UINTN  Rows = 0;
+
+  if (EFI_ERROR (This->QueryMode (This, (UINTN)This->Mode->Mode, &Cols, &Rows)) ||
+      (Cols > SHADOW_COLS) || (Rows > SHADOW_ROWS))
+  {
+    Cols = 0;
+    Rows = 0;
+  }
+
+  mShadowCols = Cols;
+  mShadowRows = Rows;
+  SetMem (mShadow, sizeof (mShadow), (UINT8)(This->Mode->Attribute & 0x7F));
+}
+
+STATIC
+VOID
+ShadowScroll (
+  IN UINT8  Attr
+  )
+{
+  if (mShadowRows < 2) {
+    return;
+  }
+
+  CopyMem (&mShadow[0][0], &mShadow[1][0], (mShadowRows - 1) * SHADOW_COLS);
+  SetMem (&mShadow[mShadowRows - 1][0], SHADOW_COLS, Attr);
+  if (mLastHlRow > 0) {
+    mLastHlRow--;
+  }
+}
+
+/**
+  Record the attribute of the cells String is about to cover, following the
+  cursor the way the text console moves it.
+**/
+STATIC
+VOID
+ShadowWrite (
+  IN EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL  *This,
+  IN CONST CHAR16                     *String
+  )
+{
+  INTN     Row  = This->Mode->CursorRow;
+  INTN     Col  = This->Mode->CursorColumn;
+  UINT8    Attr = (UINT8)(This->Mode->Attribute & 0x7F);
+  BOOLEAN  Hl   = (BOOLEAN)(Attr == mHlAttr);
+  INTN     HlRow = -1;
+
+  if ((mShadowCols == 0) || (Row < 0) || (Col < 0)) {
+    return;
+  }
+
+  for ( ; *String != CHAR_NULL; String++) {
+    switch (*String) {
+      case CHAR_CARRIAGE_RETURN:
+        Col = 0;
+        break;
+      case CHAR_LINEFEED:
+        if ((UINTN)Row + 1 < mShadowRows) {
+          Row++;
+        } else {
+          ShadowScroll (Attr);
+        }
+        break;
+      case CHAR_BACKSPACE:
+        if (Col > 0) {
+          Col--;
+        }
+        break;
+      case 0xFFF0:    // NARROW_CHAR (glyph width marker, no cell)
+      case 0xFFF1:    // WIDE_CHAR
+        break;
+      default:
+        if ((UINTN)Col >= mShadowCols) {
+          Col = 0;
+          if ((UINTN)Row + 1 < mShadowRows) {
+            Row++;
+          } else {
+            ShadowScroll (Attr);
+          }
+        }
+        if ((UINTN)Row < mShadowRows) {
+          mShadow[Row][Col] = Attr;
+          if (Hl && (HlRow < 0)) {
+            HlRow = Row;
+          }
+        }
+        Col++;
+        break;
+    }
+  }
+
+  if (HlRow >= 0) {
+    mLastHlRow = (UINTN)HlRow;
+    mHlSeq++;
+  }
+}
+
+STATIC
+EFI_STATUS
+EFIAPI
+HookOutputString (
+  IN EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL  *This,
+  IN CHAR16                           *String
+  )
+{
+  if ((This == mConOut) && (String != NULL)) {
+    ShadowWrite (This, String);
+  }
+
+  return mOrgOutputString (This, String);
+}
+
+STATIC
+EFI_STATUS
+EFIAPI
+HookClearScreen (
+  IN EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL  *This
+  )
+{
+  EFI_STATUS  Status;
+
+  Status = mOrgClearScreen (This);
+  if (This == mConOut) {
+    SetMem (mShadow, sizeof (mShadow), (UINT8)(This->Mode->Attribute & 0x7F));
+  }
+
+  return Status;
+}
+
+STATIC
+EFI_STATUS
+EFIAPI
+HookSetMode (
+  IN EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL  *This,
+  IN UINTN                            ModeNumber
+  )
+{
+  EFI_STATUS  Status;
+
+  Status = mOrgSetMode (This, ModeNumber);
+  if (This == mConOut) {
+    ShadowReset (This);
+  }
+
+  return Status;
+}
+
+/**
+  Hook the system console output once (when firmware UI starts).
+**/
+STATIC
+VOID
+HookConsoleOut (
+  VOID
+  )
+{
+  EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL  *ConOut = gST->ConOut;
+  EFI_TPL                          OldTpl;
+
+  if ((ConOut == NULL) || (ConOut == mConOut) || (ConOut->Mode == NULL)) {
+    return;
+  }
+
+  if (mConOut != NULL) {
+    //
+    // The console changed: put the old one back before hooking the new one.
+    //
+    OldTpl = gBS->RaiseTPL (TPL_NOTIFY);
+    mConOut->OutputString = mOrgOutputString;
+    mConOut->ClearScreen  = mOrgClearScreen;
+    mConOut->SetMode      = mOrgSetMode;
+    gBS->RestoreTPL (OldTpl);
+  }
+
+  mHlAttr = (UINT8)((PcdGet8 (PcdBrowserFieldTextHighlightColor) |
+                     PcdGet8 (PcdBrowserFieldBackgroundHighlightColor)) & 0x7F);
+
+  OldTpl           = gBS->RaiseTPL (TPL_NOTIFY);
+  mConOut          = ConOut;
+  mOrgOutputString = ConOut->OutputString;
+  mOrgClearScreen  = ConOut->ClearScreen;
+  mOrgSetMode      = ConOut->SetMode;
+  mHlSeq           = 0;
+  mLastHlRow       = 0;
+  ShadowReset (ConOut);
+  ConOut->OutputString = HookOutputString;
+  ConOut->ClearScreen  = HookClearScreen;
+  ConOut->SetMode      = HookSetMode;
+  gBS->RestoreTPL (OldTpl);
+
+  DEBUG ((DEBUG_ERROR, "TouchKbd: menu tap support on (%ux%u text, highlight attr %02x)\n",
+          (UINT32)mShadowCols, (UINT32)mShadowRows, mHlAttr));
+}
+
+STATIC
+BOOLEAN
+ShadowRowHighlighted (
+  IN UINTN  Row
+  )
+{
+  UINTN  Col;
+
+  if (Row >= mShadowRows) {
+    return FALSE;
+  }
+
+  for (Col = 0; Col < mShadowCols; Col++) {
+    if (mShadow[Row][Col] == mHlAttr) {
+      return TRUE;
+    }
+  }
+
+  return FALSE;
+}
+
+/**
+  Rows of the highlighted item: the run of highlighted rows around the row
+  written last with the highlight attribute.
+**/
+STATIC
+BOOLEAN
+HighlightBlock (
+  OUT UINTN  *Top,
+  OUT UINTN  *Bottom
+  )
+{
+  UINTN  Row;
+  UINTN  Best;
+  UINTN  BestDistance;
+  UINTN  Distance;
+
+  if ((mShadowRows == 0) || (mHlSeq == 0)) {
+    return FALSE;
+  }
+
+  Row = mLastHlRow;
+  if (!ShadowRowHighlighted (Row)) {
+    //
+    // The latest highlight was overwritten: take the nearest row that
+    // still has one.
+    //
+    Best         = MAX_UINTN;
+    BestDistance = MAX_UINTN;
+    for (Row = 0; Row < mShadowRows; Row++) {
+      if (!ShadowRowHighlighted (Row)) {
+        continue;
+      }
+      Distance = (Row > mLastHlRow) ? Row - mLastHlRow : mLastHlRow - Row;
+      if (Distance < BestDistance) {
+        Best         = Row;
+        BestDistance = Distance;
+      }
+    }
+    if (Best == MAX_UINTN) {
+      return FALSE;
+    }
+    Row = Best;
+  }
+
+  *Top = Row;
+  while ((*Top > 0) && ShadowRowHighlighted (*Top - 1)) {
+    (*Top)--;
+  }
+  *Bottom = Row;
+  while (ShadowRowHighlighted (*Bottom + 1)) {
+    (*Bottom)++;
+  }
+
+  return TRUE;
+}
+
+STATIC
+VOID
+NavStop (
+  IN CONST CHAR8  *Why
+  )
+{
+  if (mTapLogs < 40) {
+    mTapLogs++;
+    DEBUG ((DEBUG_ERROR, "TouchKbd: menu nav to row %d %a after %u keys\n",
+            mNavTarget, Why, (UINT32)mNavSteps));
+  }
+  mNavTarget = -1;
+}
+
+STATIC
+VOID
+NavSendStep (
+  VOID
+  )
+{
+  mNavSteps++;
+  mNavSentSeq = mHlSeq;
+  mNavSeenSeq = mHlSeq;
+  mNavSettle  = 0;
+  mNavIdle    = 0;
+  SendKey (mNavScan, CHAR_NULL, EFI_SHIFT_STATE_VALID);
+}
+
+/**
+  A tap on the text area while firmware UI runs.
+**/
+STATIC
+VOID
+MenuTap (
+  IN UINT64  X,
+  IN UINT64  Y
+  )
+{
+  EFI_GRAPHICS_OUTPUT_MODE_INFORMATION  *Info = mGop->Mode->Info;
+  UINT64                                DeltaX;
+  UINT64                                DeltaY;
+  UINT64                                Col;
+  UINT64                                Row;
+  UINTN                                 Top;
+  UINTN                                 Bottom;
+  BOOLEAN                               Found;
+
+  if ((mConOut == NULL) || (gST->ConOut != mConOut) || (mShadowCols == 0)) {
+    return;
+  }
+
+  //
+  // GraphicsConsole centres the text grid (DeltaX/DeltaY) and uses
+  // EFI_GLYPH_WIDTH x EFI_GLYPH_HEIGHT cells.
+  //
+  if ((Info->HorizontalResolution < mShadowCols * EFI_GLYPH_WIDTH) ||
+      (Info->VerticalResolution < mShadowRows * EFI_GLYPH_HEIGHT))
+  {
+    return;
+  }
+
+  DeltaX = (Info->HorizontalResolution - mShadowCols * EFI_GLYPH_WIDTH) / 2;
+  DeltaY = (Info->VerticalResolution - mShadowRows * EFI_GLYPH_HEIGHT) / 2;
+  if ((X < DeltaX) || (Y < DeltaY)) {
+    return;
+  }
+
+  Col = (X - DeltaX) / EFI_GLYPH_WIDTH;
+  Row = (Y - DeltaY) / EFI_GLYPH_HEIGHT;
+  if ((Col >= mShadowCols) || (Row >= mShadowRows)) {
+    return;
+  }
+
+  Found = HighlightBlock (&Top, &Bottom);
+  if (mTapLogs < 40) {
+    mTapLogs++;
+    DEBUG ((DEBUG_ERROR, "TouchKbd: tap %u,%u -> text row %u col %u, highlight %d-%d\n",
+            (UINT32)X, (UINT32)Y, (UINT32)Row, (UINT32)Col,
+            Found ? (INT32)Top : -1, Found ? (INT32)Bottom : -1));
+  }
+
+  mNavTarget = -1;
+  if (!Found) {
+    return;
+  }
+
+  if ((Row >= Top) && (Row <= Bottom)) {
+    //
+    // The selected item itself: open/activate it.
+    //
+    SendKey (SCAN_NULL, CHAR_CARRIAGE_RETURN, EFI_SHIFT_STATE_VALID);
+    return;
+  }
+
+  mNavTarget  = (INTN)Row;
+  mNavScan    = (Row > Bottom) ? SCAN_DOWN : SCAN_UP;
+  mNavSteps   = 0;
+  mNavLastTop = Top;
+  NavSendStep ();
+}
+
+/**
+  Move the highlight one item per redraw until it reaches the tapped row.
+**/
+STATIC
+VOID
+MenuNavPoll (
+  VOID
+  )
+{
+  UINTN  Seq = mHlSeq;
+  UINTN  Top;
+  UINTN  Bottom;
+
+  if (mNavTarget < 0) {
+    return;
+  }
+
+  if (Seq == mNavSentSeq) {
+    if (++mNavIdle >= NAV_IDLE_POLLS) {
+      NavStop ("stopped (no redraw)");
+    }
+    return;
+  }
+
+  //
+  // The display engine runs below this timer's TPL and may be in the
+  // middle of a redraw: wait until no new highlight was written for a bit.
+  //
+  if (Seq != mNavSeenSeq) {
+    mNavSeenSeq = Seq;
+    mNavSettle  = 0;
+    return;
+  }
+  if (++mNavSettle < NAV_SETTLE_POLLS) {
+    return;
+  }
+
+  if (!HighlightBlock (&Top, &Bottom)) {
+    NavStop ("stopped (highlight gone)");
+    return;
+  }
+
+  if (((UINTN)mNavTarget >= Top) && ((UINTN)mNavTarget <= Bottom)) {
+    NavStop ("reached");
+    return;
+  }
+
+  //
+  // Stop when the highlight jumped past the row (it is not selectable),
+  // did not move further (first/last item, scrolling) or wrapped around.
+  //
+  if (mNavScan == SCAN_DOWN) {
+    if ((Top > (UINTN)mNavTarget) || (Top <= mNavLastTop)) {
+      NavStop ("stopped (not selectable)");
+      return;
+    }
+  } else {
+    if ((Bottom < (UINTN)mNavTarget) || (Top >= mNavLastTop)) {
+      NavStop ("stopped (not selectable)");
+      return;
+    }
+  }
+
+  if (mNavSteps >= NAV_MAX_STEPS) {
+    NavStop ("stopped (too far)");
+    return;
+  }
+
+  mNavLastTop = Top;
+  NavSendStep ();
+}
+
 STATIC
 VOID
 EFIAPI
@@ -605,11 +1099,16 @@ PollTouch (
         // per new touch; the boot manager ignores it until its hot keys are
         // registered).
         //
-        DEBUG ((DEBUG_ERROR, "TouchKbd: screen tap -> boot menu\n"));
+        DEBUG ((DEBUG_ERROR, "TouchKbd: screen tap %u,%u -> boot menu\n",
+                (UINT32)State.CurrentX, (UINT32)State.CurrentY));
         SendKey (SCAN_DOWN, CHAR_NULL, EFI_SHIFT_STATE_VALID);
+      } else if (State.CurrentY < mTop) {
+        MenuTap (State.CurrentX, State.CurrentY);
       }
     }
   }
+
+  MenuNavPoll ();
 
   if (!Touching && mTouching && (mPressedRow >= 0)) {
     Row         = mPressedRow;
@@ -781,6 +1280,7 @@ OnReadyToBoot (
   mPreBoot = FALSE;
   if (BootingFirmwareUi ()) {
     DEBUG ((DEBUG_INFO, "TouchKbd: firmware UI boot, keyboard stays\n"));
+    HookConsoleOut ();
     Activate ();
   } else {
     DEBUG ((DEBUG_ERROR, "TouchKbd: OS loader boot, full screen\n"));
@@ -856,6 +1356,7 @@ OnImageLoad (
     if (IsFirmwareUiImage (Image)) {
       DEBUG ((DEBUG_ERROR, "TouchKbd: firmware UI loaded, keyboard on\n"));
       mPreBoot = FALSE;
+      HookConsoleOut ();
       Activate ();
     }
   }

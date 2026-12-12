@@ -1058,6 +1058,20 @@ UsbStatusNotify (
          MmioRead32(mOp + 0x04),
          MmioRead32(mOp + OP_PORTSC),
          Status));
+
+  /*
+   * Is the OTG port powered?  MUIC STATUS2 bit 6 (VBVolt) is the VBUS
+   * voltage at the connector, whoever drives it.
+   */
+  if (mPmicBusReady) {
+    UINT8       Status2 = 0;
+    EFI_STATUS  I2cStatus;
+
+    I2cStatus = I2cReadReg(&mPmicBus, FixedPcdGet8(PcdMuicI2cAddress),
+                           MAX77849_MUIC_STATUS2, &Status2);
+    DEBUG((EFI_D_ERROR, "UsbHost: 3s VBUS at connector %u (MUIC status2 %02x %r), boost %a\n",
+           (UINT32)((Status2 >> 6) & 1), Status2, I2cStatus, mBoostOn ? "on" : "off"));
+  }
 }
 
 /*

@@ -664,6 +664,61 @@ ON_EXIT:
   @return EFI_SUCCESS       The transfer finished OK.
 
 **/
+/**
+  Log what the controller made of a transfer that timed out: whether it
+  fetched the QH (overlay pointers), the token status bits, and whether the
+  schedule and frame counter are still moving.  Limited to a few transfers.
+**/
+STATIC
+VOID
+EhcLogStuckTransfer (
+  IN USB2_HC_DEV  *Ehc,
+  IN URB          *Urb
+  )
+{
+  STATIC UINTN  mStuckLogs = 0;
+  UINT32        *Qh;
+  EHC_QTD       *Qtd;
+  UINT32        Frame0;
+
+  if (mStuckLogs >= 4) {
+    return;
+  }
+
+  mStuckLogs++;
+  Frame0 = EhcReadOpReg (Ehc, EHC_FRINDEX_OFFSET);
+  gBS->Stall (2000);
+
+  Qh = (UINT32 *)&Urb->Qh->QhHw;
+  DEBUG ((
+    DEBUG_ERROR,
+    "Ehc: stuck dev %u ep %u: QH %08x %08x %08x cur %08x next %08x tok %08x\n",
+    (UINT32)Urb->Ep.DevAddr,
+    (UINT32)Urb->Ep.EpAddr,
+    Qh[0],
+    Qh[1],
+    Qh[2],
+    Qh[3],
+    Qh[4],
+    Qh[6]
+    ));
+
+  if (!IsListEmpty (&Urb->Qh->Qtds)) {
+    Qtd = EFI_LIST_CONTAINER (Urb->Qh->Qtds.ForwardLink, EHC_QTD, QtdList);
+    DEBUG ((
+      DEBUG_ERROR,
+      "Ehc: stuck first qTD tok %08x, cmd %08x sts %08x frindex %x->%x async %08x portsc %08x\n",
+      ((UINT32 *)&Qtd->QtdHw)[2],
+      EhcReadOpReg (Ehc, EHC_USBCMD_OFFSET),
+      EhcReadOpReg (Ehc, EHC_USBSTS_OFFSET),
+      Frame0,
+      EhcReadOpReg (Ehc, EHC_FRINDEX_OFFSET),
+      EhcReadOpReg (Ehc, EHC_ASYNC_HEAD_OFFSET),
+      EhcReadOpReg (Ehc, EHC_PORT_STAT_OFFSET)
+      ));
+  }
+}
+
 EFI_STATUS
 EhcExecTransfer (
   IN  USB2_HC_DEV  *Ehc,
@@ -704,6 +759,7 @@ EhcExecTransfer (
   if (!Finished) {
     DEBUG ((DEBUG_VERBOSE, "EhcExecTransfer: transfer not finished in %dms\n", (UINT32)TimeOut));
     EhcDumpQh (Urb->Qh, NULL, FALSE);
+    EhcLogStuckTransfer (Ehc, Urb);
 
     Status = EFI_TIMEOUT;
   } else if (Urb->Result != EFI_USB_NOERROR) {

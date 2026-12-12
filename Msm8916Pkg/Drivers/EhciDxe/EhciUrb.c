@@ -209,6 +209,20 @@ EhcCreateQh (
     // EHCI_TUNE_RL_TT).  Interrupt QHs set it to 0 below as well.
     //
     QhHw->NakReload = 0;
+    //
+    // ChipIdea integrated TT: a device on the root port is addressed with
+    // hub address 0 (TTCTRL.TTHA) and the 1-based root port number, as
+    // Linux ehci-hcd does for TDI controllers (qh_make: ttport << 23).  The
+    // USB bus driver passes port 0 for root-port devices because a standard
+    // EHCI hands them to a companion controller; port 0 does not exist, so
+    // the TT never finishes the split transaction.
+    //
+    if (FixedPcdGetBool (PcdUsbEhciChipIdeaQuirk) &&
+        (QhHw->HubAddr == 0) && (QhHw->PortNum == 0))
+    {
+      QhHw->PortNum = 1;
+    }
+
     if (mSplitQhLogs < 6) {
       mSplitQhLogs++;
       DEBUG ((
@@ -219,8 +233,8 @@ EhcCreateQh (
         (UINT32)Ep->EpAddr,
         (UINT32)Ep->Type,
         (UINT32)Ep->MaxPacket,
-        (UINT32)Ep->HubAddr,
-        (UINT32)Ep->HubPort
+        (UINT32)QhHw->HubAddr,
+        (UINT32)QhHw->PortNum
         ));
     }
   }

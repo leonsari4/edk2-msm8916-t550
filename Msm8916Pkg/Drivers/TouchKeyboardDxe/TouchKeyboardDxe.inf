@@ -46,6 +46,10 @@
   gEfiGraphicsOutputProtocolGuid
   gPlatformKeypadPollProtocolGuid
 
+[Pcd]
+  gEfiMdeModulePkgTokenSpaceGuid.PcdBrowserFieldTextHighlightColor
+  gEfiMdeModulePkgTokenSpaceGuid.PcdBrowserFieldBackgroundHighlightColor
+
 [Depex]
   gEfiAbsolutePointerProtocolGuid AND
   gEfiGraphicsOutputProtocolGuid AND
