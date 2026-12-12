@@ -43,6 +43,7 @@
   gEfiAbsolutePointerProtocolGuid
   gEfiDevicePathProtocolGuid
   gQcomPm8x41ProtocolGuid
+  gPlatformKeypadPollProtocolGuid
 
 [Depex]
   gQcomPm8x41ProtocolGuid

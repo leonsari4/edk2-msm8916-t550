@@ -201,7 +201,28 @@ EhcCreateQh (
   QhHw->DataToggle   = Ep->Toggle;
 
   if (Ep->DevSpeed != EFI_USB_SPEED_HIGH) {
+    STATIC UINTN  mSplitQhLogs = 0;
+
     QhHw->Status |= QTD_STAT_DO_SS;
+    //
+    // Full/low speed through a TT: NAK counter reload 0 (EHCI 4.9; Linux
+    // EHCI_TUNE_RL_TT).  Interrupt QHs set it to 0 below as well.
+    //
+    QhHw->NakReload = 0;
+    if (mSplitQhLogs < 6) {
+      mSplitQhLogs++;
+      DEBUG ((
+        DEBUG_ERROR,
+        "Ehc: %a-speed QH dev %u ep %u type %u maxpkt %u tt hub %u port %u\n",
+        (Ep->DevSpeed == EFI_USB_SPEED_LOW) ? "low" : "full",
+        (UINT32)Ep->DevAddr,
+        (UINT32)Ep->EpAddr,
+        (UINT32)Ep->Type,
+        (UINT32)Ep->MaxPacket,
+        (UINT32)Ep->HubAddr,
+        (UINT32)Ep->HubPort
+        ));
+    }
   }
 
   switch (Ep->Type) {

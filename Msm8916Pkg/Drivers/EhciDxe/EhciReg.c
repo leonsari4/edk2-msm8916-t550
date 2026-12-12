@@ -98,9 +98,18 @@ EhcChipIdeaPostReset (
   /* Bus setup from the vendor init sequence. */
   MmioWrite32 (Vendor + 0x90, 0);                 /* SBUSCFG */
   MmioWrite32 (Vendor + 0x98, 0x8);               /* AHB_MODE */
+  /*
+   * GENCONFIG bit 4 (TXFIFO_IDLE_FORCE_DIS) cleared: Qualcomm's rx buffer
+   * collision workaround (Linux ci_hdrc_msm controller reset event).
+   */
+  MmioAnd32 (Vendor + 0x9C, (UINT32)~BIT4);
 
-  /* Host mode (CM=3). */
-  MmioAndThenOr32 (Op + ModeOffset, (UINT32)~USBMODE_CM_MASK, USBMODE_CM_HOST);
+  /*
+   * Host mode (CM=3) with streaming disabled (SDIS, bit 4): the MSM USB
+   * core needs it (downstream ehci-msm writes USBMODE = 0x13, Linux
+   * ci_hdrc_msm sets CI_HDRC_DISABLE_STREAMING).
+   */
+  MmioAndThenOr32 (Op + ModeOffset, (UINT32)~USBMODE_CM_MASK, USBMODE_CM_HOST | BIT4);
 
   /* Power the root port and bring the PHY out of suspend/low power. */
   MmioAnd32 (Op + 0x44, (UINT32)~(CI_PORTSC_PHCD | CI_PORTSC_SUSPEND));

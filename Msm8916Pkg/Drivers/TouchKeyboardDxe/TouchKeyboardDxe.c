@@ -34,6 +34,7 @@
 #include <Protocol/AbsolutePointer.h>
 #include <Protocol/DevicePath.h>
 #include <Protocol/GraphicsOutput.h>
+#include <Protocol/LoadedImage.h>
 #include <Protocol/SimpleTextInEx.h>
 
 //
@@ -194,6 +195,14 @@ STATIC UINT32   mStride;           // pixels per scan line
 STATIC UINT32   mTop;              // first scan line of the strip
 STATIC UINT32   mHeight;           // strip height
 STATIC BOOLEAN  mActive;
+//
+// TRUE until the boot manager starts something (ReadyToBoot or a firmware
+// UI image load).  While set, a tap above the keyboard (the boot countdown
+// screen) sends Down, one of the boot-menu hot keys.
+//
+STATIC BOOLEAN  mPreBoot = TRUE;
+STATIC EFI_EVENT  mImageLoadEvent;
+STATIC VOID       *mImageLoadRegistration;
 
 STATIC BOOLEAN  mShift;
 STATIC BOOLEAN  mCaps;
@@ -477,7 +486,7 @@ PressKey (
   )
 {
   CONST KEY_DEF  *Key        = &mRows[Row].Keys[Col];
-  UINT32         ShiftState  = 0;
+  UINT32         ShiftState  = EFI_SHIFT_STATE_VALID;
   BOOLEAN        Repeat      = TRUE;
   BOOLEAN        Redraw      = FALSE;
   CHAR16         Char;
@@ -590,6 +599,14 @@ PollTouch (
         DrawKey ((UINTN)Row, (UINTN)Col);
         Present ();
         Repeat = PressKey ((UINTN)Row, (UINTN)Col);
+      } else if (mPreBoot) {
+        //
+        // Boot countdown: a tap on the screen opens the boot menu (one Down
+        // per new touch; the boot manager ignores it until its hot keys are
+        // registered).
+        //
+        DEBUG ((DEBUG_ERROR, "TouchKbd: screen tap -> boot menu\n"));
+        SendKey (SCAN_DOWN, CHAR_NULL, EFI_SHIFT_STATE_VALID);
       }
     }
   }
@@ -761,12 +778,86 @@ OnReadyToBoot (
   IN VOID       *Context
   )
 {
+  mPreBoot = FALSE;
   if (BootingFirmwareUi ()) {
     DEBUG ((DEBUG_INFO, "TouchKbd: firmware UI boot, keyboard stays\n"));
     Activate ();
   } else {
     DEBUG ((DEBUG_ERROR, "TouchKbd: OS loader boot, full screen\n"));
     Deactivate (TRUE);
+  }
+}
+
+/**
+  TRUE if Image was loaded from a firmware volume file that is the UEFI Shell
+  or UiApp.
+**/
+STATIC
+BOOLEAN
+IsFirmwareUiImage (
+  IN EFI_LOADED_IMAGE_PROTOCOL  *Image
+  )
+{
+  EFI_DEVICE_PATH_PROTOCOL  *Node;
+  UINTN                     Guard;
+
+  if ((Image == NULL) || (Image->FilePath == NULL)) {
+    return FALSE;
+  }
+
+  Node = Image->FilePath;
+  for (Guard = 0; (Guard < 16) && !IsDevicePathEnd (Node); Guard++) {
+    if (DevicePathNodeLength (Node) < sizeof (EFI_DEVICE_PATH_PROTOCOL)) {
+      break;
+    }
+    if ((DevicePathType (Node) == MEDIA_DEVICE_PATH) &&
+        (DevicePathSubType (Node) == MEDIA_PIWG_FW_FILE_DP) &&
+        (DevicePathNodeLength (Node) >= sizeof (MEDIA_FW_VOL_FILEPATH_DEVICE_PATH))) {
+      EFI_GUID  FileName;
+
+      CopyMem (&FileName,
+               &((MEDIA_FW_VOL_FILEPATH_DEVICE_PATH *)Node)->FvFileName,
+               sizeof (FileName));
+      return (BOOLEAN)(CompareGuid (&FileName, &gUefiShellFileGuid) ||
+                       CompareGuid (&FileName, &mUiAppFileGuid));
+    }
+    Node = NextDevicePathNode (Node);
+  }
+  return FALSE;
+}
+
+//
+// The boot manager starts UiApp as the boot menu (hot key) without
+// signalling ReadyToBoot, so watch image loads as well: the keyboard is on
+// whenever the Shell or UiApp is loaded.
+//
+STATIC
+VOID
+EFIAPI
+OnImageLoad (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  EFI_HANDLE                 Handle;
+  UINTN                      Size;
+  EFI_LOADED_IMAGE_PROTOCOL  *Image;
+
+  for (;;) {
+    Size = sizeof (Handle);
+    if (EFI_ERROR (gBS->LocateHandle (ByRegisterNotify, NULL,
+                                      mImageLoadRegistration, &Size, &Handle))) {
+      break;
+    }
+    if (EFI_ERROR (gBS->HandleProtocol (Handle, &gEfiLoadedImageProtocolGuid,
+                                        (VOID **)&Image))) {
+      continue;
+    }
+    if (IsFirmwareUiImage (Image)) {
+      DEBUG ((DEBUG_ERROR, "TouchKbd: firmware UI loaded, keyboard on\n"));
+      mPreBoot = FALSE;
+      Activate ();
+    }
   }
 }
 
@@ -888,6 +979,13 @@ TouchKeyboardDxeInitialize (
                       &gEfiEventReadyToBootGuid, &mReadyToBootEvent);
   gBS->CreateEventEx (EVT_NOTIFY_SIGNAL, TPL_NOTIFY, OnExitBootServices, NULL,
                       &gEfiEventExitBootServicesGuid, &mExitBootServicesEvent);
+
+  Status = gBS->CreateEvent (EVT_NOTIFY_SIGNAL, TPL_CALLBACK, OnImageLoad, NULL,
+                             &mImageLoadEvent);
+  if (!EFI_ERROR (Status)) {
+    gBS->RegisterProtocolNotify (&gEfiLoadedImageProtocolGuid, mImageLoadEvent,
+                                 &mImageLoadRegistration);
+  }
 
   DEBUG ((DEBUG_ERROR, "TouchKbd: %ux%u keyboard at line %u\n", mWidth, mHeight, mTop));
   Activate ();

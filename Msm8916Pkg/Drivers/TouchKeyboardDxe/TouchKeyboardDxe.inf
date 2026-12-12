@@ -42,6 +42,7 @@
 
 [Protocols]
   gEfiAbsolutePointerProtocolGuid
+  gEfiLoadedImageProtocolGuid
   gEfiGraphicsOutputProtocolGuid
   gPlatformKeypadPollProtocolGuid
 

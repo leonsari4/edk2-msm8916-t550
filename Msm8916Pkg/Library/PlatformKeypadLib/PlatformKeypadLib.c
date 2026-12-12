@@ -183,6 +183,17 @@ PushKey (
   LIST_ENTRY          *Link;
   PLATFORM_KEY_NOTIFY *Notify;
 
+  //
+  // Report a valid (empty) shift state like a real keyboard does.  The boot
+  // manager registers its hot keys (boot menu: Up/Down/Esc/Enter) with
+  // KeyShiftState = EFI_SHIFT_STATE_VALID and both it and our own notify
+  // matching below require an exact match, so a key with KeyShiftState 0
+  // never opened the boot menu.
+  //
+  if ((KeyData->KeyState.KeyShiftState & EFI_SHIFT_STATE_VALID) == 0) {
+    KeyData->KeyState.KeyShiftState = EFI_SHIFT_STATE_VALID;
+  }
+
   if ((Dev->Tail + 1) % PLATFORM_KEYPAD_QUEUE_SIZE == Dev->Head) {
     Dev->Head = (Dev->Head + 1) % PLATFORM_KEYPAD_QUEUE_SIZE;
   }
@@ -363,11 +374,11 @@ PollButtons (
     return;
   }
 
-  // Vol+: tap = Down, hold = Up (Vol- is not readable on T550).
+  // Vol+: tap = Up, hold = Page Up.
   PollKeyLongPress(Dev, KEY_INDEX_VOL_UP,
                    (Dev->Gpio->Get(107) == 0), Now,
-                   SCAN_DOWN, CHAR_NULL,
-                   SCAN_UP, CHAR_NULL);
+                   SCAN_UP, CHAR_NULL,
+                   SCAN_PAGE_UP, CHAR_NULL);
   // Home: tap = Enter, hold = Esc/Back.
   PollKeyLongPress(Dev, KEY_INDEX_HOME,
                    (Dev->Gpio->Get(109) == 0), Now,
@@ -551,11 +562,11 @@ PollPmicButtons (
     Dev->PmicLastLatched = Latched;
   }
 
-  // Power: tap = Enter, hold = Esc. Vol-Down: tap = Down, hold = Up.
+  // Power: tap = Enter, hold = Esc. Vol-Down: tap = Down, hold = Page Down.
   PollKeyLongPress(Dev, KEY_INDEX_POWER, (RtSts & PON_KPDPWR_ON) != 0, Now, SCAN_NULL,
                    CHAR_CARRIAGE_RETURN, SCAN_ESC, CHAR_NULL);
   PollKeyLongPress(Dev, KEY_INDEX_VOL_DOWN, (RtSts & PON_RESIN_ON) != 0, Now,
-                   SCAN_DOWN, CHAR_NULL, SCAN_UP, CHAR_NULL);
+                   SCAN_DOWN, CHAR_NULL, SCAN_PAGE_DOWN, CHAR_NULL);
   PmicLatchedTap(Dev, KEY_INDEX_POWER, PON_KPDPWR_ON, RtSts, Latched,
                  SCAN_NULL, CHAR_CARRIAGE_RETURN);
   PmicLatchedTap(Dev, KEY_INDEX_VOL_DOWN, PON_RESIN_ON, RtSts, Latched,

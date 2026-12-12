@@ -26,7 +26,6 @@
 #include <Library/UefiBootManagerLib.h>
 #include <Library/UefiLib.h>
 #include <Library/UefiRuntimeServicesTableLib.h>
-#include <Protocol/AbsolutePointer.h>
 #include <Protocol/BlockIo.h>
 #include <Protocol/DevicePath.h>
 #include <Protocol/EsrtManagement.h>
@@ -1158,7 +1157,7 @@ VOID EFIAPI PlatformBootManagerAfterConsole(VOID)
   if (FirmwareVerLength > 0) {
     Print(VERSION_STRING_PREFIX L"%s\n", PcdGetPtr(PcdFirmwareVersionString));
   }
-  Print(L"Home/Power=Enter (hold=Esc), Vol+=Down (hold=Up), Vol-=Down\n");
+  Print(L"Vol+=Up Vol-=Down Home/Power=Enter Back=Esc (hold Home/Power=Esc)\n");
 
   //
   // The OS resets the SoC by dropping PS_HOLD (FADT reset register and
@@ -1371,43 +1370,6 @@ VOID EFIAPI PlatformBootManagerWaitCallback(UINT16 TimeoutRemain)
       KeypadPoll->PollPmicKeys();
     }
 
-    //
-    // Touchscreen: a tap anywhere during the countdown opens the boot menu
-    // (sent as Down, one of the boot-menu hot keys).  Nothing else reads the
-    // touch panel before a UI application starts.  Touches queued before the
-    // countdown are drained on its first tick so they cannot trigger it.
-    //
-    {
-      STATIC BOOLEAN                 TouchSent = FALSE;
-      EFI_ABSOLUTE_POINTER_PROTOCOL *Pointer   = NULL;
-      EFI_ABSOLUTE_POINTER_STATE     State;
-      BOOLEAN                        Touched   = FALSE;
-      UINTN                          Reads;
-
-      if (!TouchSent &&
-          !EFI_ERROR(gBS->LocateProtocol(&gEfiAbsolutePointerProtocolGuid,
-                                         NULL, (VOID **)&Pointer)) &&
-          (Pointer != NULL)) {
-        for (Reads = 0; Reads < 8; Reads++) {
-          if (EFI_ERROR(Pointer->GetState(Pointer, &State))) {
-            break;
-          }
-          if ((State.ActiveButtons & EFI_ABSP_TouchActive) != 0) {
-            Touched = TRUE;
-          }
-        }
-        if (Touched && (TimeoutRemain < Timeout) && (KeypadPoll != NULL) &&
-            (KeypadPoll->InjectKey != NULL)) {
-          EFI_KEY_DATA KeyData;
-
-          ZeroMem(&KeyData, sizeof(KeyData));
-          KeyData.Key.ScanCode = SCAN_DOWN;
-          TouchSent = TRUE;
-          DEBUG((DEBUG_ERROR, "PlatformBm: touch during countdown -> boot menu\n"));
-          KeypadPoll->InjectKey(&KeyData);
-        }
-      }
-    }
   }
 
   if (Timeout != 0 && TimeoutRemain <= 0) {
@@ -1422,7 +1384,7 @@ VOID EFIAPI PlatformBootManagerWaitCallback(UINT16 TimeoutRemain)
 
   Status = BootLogoUpdateProgress(
       White.Pixel, Black.Pixel,
-      L"Press any side button for Boot Options",
+      L"Press a button or tap the screen for Boot Options",
       White.Pixel, (Timeout - TimeoutRemain) * 100 / Timeout, 0);
   if (EFI_ERROR(Status)) {
     Print(L".");

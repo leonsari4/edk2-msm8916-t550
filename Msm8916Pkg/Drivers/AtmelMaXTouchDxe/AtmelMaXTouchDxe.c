@@ -20,6 +20,8 @@
 #include <Protocol/AbsolutePointer.h>
 #include <Protocol/DevicePath.h>
 #include <Protocol/QcomPm8x41.h>
+#include <Protocol/SimpleTextInEx.h>
+#include <Library/PlatformKeypadLib.h>
 
 #include <Library/GpioI2cLib.h>
 
@@ -47,6 +49,11 @@
 #define MXT_T100_YRANGE          24
 #define MXT_T100_CFG_SWITCHXY    0x20
 #define MXT_T100_DETECT          0x80
+#define MXT_T100_EVENT_MASK      0x0F
+#define MXT_T100_EVENT_DOWNUP    9      /* press and lift within one scan */
+/* T15 key array bits, as in Linux gt510.dts linux,keycodes */
+#define MXT_T15_KEY_RECENT       BIT0   /* KEY_APPSELECT */
+#define MXT_T15_KEY_BACK         BIT1   /* KEY_BACK */
 #define MXT_T100_TYPE_MASK       0x70
 #define MXT_T100_RSVD_RPTIDS     2   /* first two report IDs: screen status */
 
@@ -105,6 +112,8 @@ typedef struct {
   EFI_ABSOLUTE_POINTER_STATE    State;
   BOOLEAN                       StateChanged;
   BOOLEAN                       PendingRelease; /* lift seen before the press was read */
+  BOOLEAN                       Busy;           /* I2C transfer in progress */
+  UINT32                        T15Keys;        /* last capacitive key state */
 } TOUCH_DEV;
 
 #define TOUCH_DEV_FROM_ABSPOINTER(a) CR(a, TOUCH_DEV, AbsPointer, TOUCH_DEV_SIGNATURE)
@@ -307,6 +316,38 @@ TransformCoordinates (
 }
 
 STATIC UINTN mTouchReportLogs = 0;
+STATIC UINTN mT15Logs = 0;
+
+/*
+ * Queue a key in the platform keypad input (the same queue the side buttons
+ * and the touch keyboard use), so Back/Recent work in every console reader
+ * and as boot-menu hot keys.
+ */
+STATIC VOID
+MxtSendKey (
+  IN UINT16  ScanCode,
+  IN CHAR16  Char
+  )
+{
+  STATIC PLATFORM_KEYPAD_POLL_PROTOCOL *Keypad = NULL;
+  EFI_KEY_DATA                          KeyData;
+
+  if ((Keypad == NULL) &&
+      EFI_ERROR(gBS->LocateProtocol(&gPlatformKeypadPollProtocolGuid, NULL,
+                                    (VOID **)&Keypad))) {
+    Keypad = NULL;
+    return;
+  }
+  if ((Keypad == NULL) || (Keypad->InjectKey == NULL)) {
+    return;
+  }
+
+  ZeroMem(&KeyData, sizeof(KeyData));
+  KeyData.Key.ScanCode           = ScanCode;
+  KeyData.Key.UnicodeChar        = Char;
+  KeyData.KeyState.KeyShiftState = EFI_SHIFT_STATE_VALID;
+  Keypad->InjectKey(&KeyData);
+}
 
 STATIC VOID
 MxtUpdateState (
@@ -367,6 +408,15 @@ MxtProcessMessage (
     /* Follow one finger: the first one down until it is lifted. */
     if (Dev->ActiveTouchId == MXT_NO_TOUCH_ID) {
       if (!Detect) {
+        /*
+         * DOWNUP: a quick tap whose press and lift fell into one scan
+         * (status 19 on this panel).  Report it as press + lift.
+         */
+        if ((StatusByte & MXT_T100_EVENT_MASK) == MXT_T100_EVENT_DOWNUP) {
+          TransformCoordinates(Dev, &X, &Y);
+          MxtUpdateState(Dev, TRUE, X, Y);
+          Dev->PendingRelease = TRUE;
+        }
         return TRUE;
       }
       Dev->ActiveTouchId = Id;
@@ -414,9 +464,22 @@ MxtProcessMessage (
 
   if (Dev->T15MinId != 0 && ReportId >= Dev->T15MinId &&
       ReportId <= Dev->T15MaxId) {
-    if (mTouchReportLogs++ < 20) {
-      DEBUG((EFI_D_ERROR, "maXTouch: T15 report %u status %02x %02x\n",
-             ReportId, Msg[1], Msg[2]));
+    /* Capacitive Recent/Back keys: bitmask in message bytes 2..5 (Linux). */
+    UINT32 Keys    = (UINT32)Msg[2] | ((UINT32)Msg[3] << 8) |
+                     ((UINT32)Msg[4] << 16) | ((UINT32)Msg[5] << 24);
+    UINT32 Pressed = Keys & ~Dev->T15Keys;
+
+    Dev->T15Keys = Keys;
+    if (mT15Logs < 16) {
+      mT15Logs++;
+      DEBUG((EFI_D_ERROR, "maXTouch: T15 keys %08x (status %02x)\n",
+             Keys, Msg[1]));
+    }
+    if ((Pressed & MXT_T15_KEY_BACK) != 0) {
+      MxtSendKey(SCAN_ESC, CHAR_NULL);
+    }
+    if ((Pressed & MXT_T15_KEY_RECENT) != 0) {
+      MxtSendKey(SCAN_NULL, CHAR_TAB);
     }
   }
 
@@ -492,6 +555,8 @@ MxtPollIfPending (
    * something to fetch.  A slow forced poll covers boards where INT is not
    * wired the way we expect.
    */
+  EFI_TPL OldTpl;
+
   if ((Dev->IntGpio != GPIO_NONE) &&
       (gGpioTlmm->Get(Dev->IntGpio) != 0)) {
     if ((Dev->PollCalls % 10) != 0) {
@@ -500,8 +565,23 @@ MxtPollIfPending (
     }
   }
 
+  /*
+   * GetState (any TPL) and WaitForInput (TPL_NOTIFY) can nest.  The
+   * bit-banged bus must never see two transfers interleaved (that left SDA
+   * stuck low): a caller that finds a transfer running just skips this poll.
+   */
+  OldTpl = gBS->RaiseTPL(TPL_NOTIFY);
+  if (Dev->Busy) {
+    gBS->RestoreTPL(OldTpl);
+    return;
+  }
+  Dev->Busy = TRUE;
+  gBS->RestoreTPL(OldTpl);
+
   Dev->PollCalls++;
   MxtPoll(Dev);
+
+  Dev->Busy = FALSE;
 }
 
 STATIC EFI_STATUS
