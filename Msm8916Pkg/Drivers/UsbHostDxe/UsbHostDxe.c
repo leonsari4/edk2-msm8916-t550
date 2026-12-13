@@ -962,19 +962,93 @@ SelfTest (
 }
 
 /*
- * Controller reset, ULPI PHY init and host mode. ChipIdea also resets the
- * ULPI PHY on a controller reset, so this whole sequence belongs together
- * (Linux redoes it on every CI_HDRC_CONTROLLER_RESET_EVENT).
+ * ULPI register read that reports a timeout (UlpiRead returns 0xFF then).
  */
+STATIC EFI_STATUS
+UlpiReadChecked (
+  IN  UINT8  Reg,
+  OUT UINT8  *Val
+  )
+{
+  UINTN Viewport = mOp + OP_ULPI_VIEWPORT;
+
+  MmioWrite32(Viewport, ULPI_WAKEUP);
+  if (!WaitClear(Viewport, ULPI_WAKEUP, 10000)) {
+    return EFI_TIMEOUT;
+  }
+
+  MmioWrite32(Viewport, ULPI_RUN | ((UINT32)Reg << 16));
+  if (!WaitClear(Viewport, ULPI_RUN, 10000)) {
+    return EFI_TIMEOUT;
+  }
+
+  *Val = (UINT8)(MmioRead32(Viewport) >> 8);
+  return EFI_SUCCESS;
+}
+
 /*
- * Host-mode PHY/controller setup, as Linux does it on MSM8916 when the
- * port is a host (phy-qcom-usb-hs set_mode(HOST) with an extcon, and
- * ci_hdrc_msm CONTROLLER_RESET_EVENT):
- *  - ULPI MISC_A: clear VBUSVLDEXTSEL and VBUSVLDEXT (forcing VBUS valid
- *    is the device-mode setup used by lk2nd's fastboot);
- *  - ULPI PWR_CLK_MNG: OTG comparators off;
- *  - GENCONFIG_2: ULPI_TX_PKT_EN_CLR_FIX cleared (Linux, non-HSIC);
- *  - session valid from software (GENCONFIG_2 bit 7 + USBCMD bit 25).
+ * Samsung's tuning, then a PHY power-on reset so the PHY really uses it
+ * (Linux phy_power_on order: init-seq, then the "por" reset, which
+ * ci_hdrc_msm_por_reset() does as HS_PHY_CTRL bit 0 for at least 10 us).
+ * Qualcomm's phy-msm-usb.c: "It is required to reset USB PHY after
+ * programming the USB PHY Override registers to get the new values into
+ * effect".  Until v0.51 the tuning was written but never latched.
+ */
+STATIC VOID
+PhyTuneAndPowerOnReset (
+  VOID
+  )
+{
+  UINT32      PhyCtrl;
+  UINT8       Id;
+  UINTN       Ms;
+  EFI_STATUS  Status;
+  UINT8       T[4];
+  UINTN       Index;
+  BOOLEAN     Lost;
+
+  UlpiApplyTuning();
+
+  PhyCtrl = MmioRead32(USB_HS_PHY_CTRL);
+  MmioOr32(USB_HS_PHY_CTRL, HS_PHY_POR_ASSERT);
+  MicroSecondDelay(12);
+  MmioAnd32(USB_HS_PHY_CTRL, ~(UINT32)HS_PHY_POR_ASSERT);
+
+  Id     = 0;
+  Status = EFI_TIMEOUT;
+  for (Ms = 1; Ms <= 20; Ms++) {
+    MicroSecondDelay(1000);
+    Status = UlpiReadChecked(0x00, &Id);
+    if (!EFI_ERROR(Status)) {
+      break;
+    }
+  }
+
+  Lost = FALSE;
+  for (Index = 0; Index < ARRAY_SIZE(T); Index++) {
+    T[Index] = UlpiRead((UINT8)(ULPI_EXT_VENDOR_SPECIFIC + Index));
+    if (T[Index] != mPhyInitSeq[Index][1]) {
+      Lost = TRUE;
+    }
+  }
+  if (Lost) {
+    UlpiApplyTuning();
+  }
+
+  DEBUG((EFI_D_ERROR, "UsbHost: PHY POR (PHY_CTRL %08x): ULPI %r after %u ms, id %02x, tuning %02x %02x %02x %02x%a\n",
+         PhyCtrl, Status, (UINT32)Ms, Id, T[0], T[1], T[2], T[3], Lost ? " lost, rewritten" : ""));
+}
+
+/*
+ * Host-mode PHY/controller setup:
+ *  - VBUS valid and session valid from software, as lk2nd's working
+ *    fastboot USB does it (target_usb_init: ULPI MISC_A VBUSVLDEXTSEL and
+ *    VBUSVLDEXT, GENCONFIG_2 bit 7, USBCMD bit 25).  The PHY's own VBUS
+ *    input sees nothing on this board (ULPI USB_INT_STS 0x18: session end,
+ *    no VBUS valid); with Linux's host setup instead (MISC_A cleared, OTG
+ *    comparators off, v0.51) a low-speed keyboard's port never enabled.
+ *    We supply VBUS from the MAX77849 boost, so claiming it is the truth.
+ *  - GENCONFIG_2: ULPI_TX_PKT_EN_CLR_FIX cleared (Linux ci_hdrc_msm, non-HSIC).
  */
 STATIC EFI_STATUS
 ConfigureHostPhy (
@@ -983,17 +1057,21 @@ ConfigureHostPhy (
 {
   EFI_STATUS Status;
 
-  Status = UlpiWrite(ULPI_MISC_A_CLR, ULPI_MISC_A_VBUSVLDEXTSEL | ULPI_MISC_A_VBUSVLDEXT);
+  Status = UlpiWrite(ULPI_MISC_A_SET, ULPI_MISC_A_VBUSVLDEXTSEL | ULPI_MISC_A_VBUSVLDEXT);
   if (EFI_ERROR(Status)) {
     return Status;
   }
-  UlpiWrite(ULPI_PWR_CLK_MNG_SET, ULPI_PWR_OTG_COMP_DISABLE);
   MmioAnd32(USB_GENCONFIG_2, ~(UINT32)GENCONFIG_2_ULPI_TX_PKT_EN_CLR_FIX);
   MmioOr32(USB_GENCONFIG_2, GENCONFIG_2_SESS_VLD_CTRL_EN);
   MmioOr32(mOp + OP_USBCMD, USBCMD_SESS_VLD_CTRL);
   return EFI_SUCCESS;
 }
 
+/*
+ * Controller reset, ULPI PHY init and host mode. ChipIdea also resets the
+ * ULPI PHY on a controller reset, so this whole sequence belongs together
+ * (Linux redoes it on every CI_HDRC_CONTROLLER_RESET_EVENT).
+ */
 STATIC EFI_STATUS
 ResetAndConfigure (
   IN BOOLEAN  Lpm
@@ -1016,21 +1094,16 @@ ResetAndConfigure (
     MmioAndThenOr32(mOp + OP_PORTSC, ~PORTSC_PTS_MASK, PORTSC_PTS_ULPI);
   }
 
-  /*
-   * On the J5 the PHY's VBUS pin is not wired to the connector (VBUS is
-   * sensed by the MUIC/charger), so the PHY and controller never see a valid
-   * session by themselves. lk2nd's working fastboot USB forces both in
-   * software (target_usb_init: ULPI MISC_A, GENCONFIG_2 bit 7, USBCMD bit 25),
-   * as does Linux ci_hdrc_msm when VBUS comes from an extcon. We supply VBUS
-   * from the SM5703 boost, so claiming it is valid is the truth.
-   */
+  /* Host mode first, then tuning + PHY POR (Linux: tdi_reset, then phy_power_on) */
+  MmioAndThenOr32(mOp + (Lpm ? OP_USBMODE_LPM : OP_USBMODE_NOLPM), ~USBMODE_CM_MASK, USBMODE_CM_HOST);
+  PhyTuneAndPowerOnReset();
+
+  /* VBUS/session valid from software (see ConfigureHostPhy) */
   Status = ConfigureHostPhy();
   if (EFI_ERROR(Status)) {
     DEBUG((EFI_D_ERROR, "UsbHost: ULPI write failed: %r (PHY unpowered?)\n", Status));
     return Status;
   }
-
-  UlpiApplyTuning();
 
   /*
    * ULPI FUNC_CTRL powers up with the device-side 1.5k D+ pull-up
@@ -1174,8 +1247,19 @@ UsbHostDxeInitialize (
   MmioOr32(GCC_USB2A_PHY_SLEEP_CBCR, BIT0);
 
   STEP("block resets");
-  /* Start from a clean controller and PHY */
-  BlockReset(GCC_USB_HS_BCR);
+  /*
+   * Start from a clean controller and PHY, as Qualcomm's msm_otg_phy_reset()
+   * does it: link block reset asserted, PHY block reset pulsed, then the link
+   * released.  lk2nd only ever resets the link, so until now the PHY kept
+   * whatever state fastboot left it in.
+   */
+  MmioWrite32(GCC_USB_HS_BCR, 1);
+  MmioWrite32(GCC_USB2A_PHY_BCR, 1);
+  MicroSecondDelay(10000);
+  MmioWrite32(GCC_USB2A_PHY_BCR, 0);
+  MicroSecondDelay(1000);
+  MmioWrite32(GCC_USB_HS_BCR, 0);
+  MicroSecondDelay(10000);
 
   mOp = USB_CAP + (MmioRead32(USB_CAP) & 0xFF);
   Lpm = (MmioRead32(USB_HCCPARAMS) & HCCPARAMS_LEN) != 0;

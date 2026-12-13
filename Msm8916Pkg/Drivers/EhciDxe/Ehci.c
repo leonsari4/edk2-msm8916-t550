@@ -18,6 +18,39 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 
 #include "Ehci.h"
 
+#include <Library/PrintLib.h>
+#include <Library/TimerLib.h>
+
+//
+// ChipIdea PORTSC bit 24 (PFSC): port force full speed connect, no HS chirp.
+//
+#define CI_PORTSC_PFSC  BIT24
+
+//
+// ChipIdea root port reset trace.  PORTSC is sampled into RAM while the
+// reset and the high-speed handshake run (phase 0, first 20 ms after PR is
+// set) and after PR is cleared (phase 1, 20 ms), then printed once the port
+// has settled, so the slow framebuffer console does not change the timing.
+// No ULPI viewport access happens while the port is in reset.
+//
+#define EHC_TRACE_MAX   24
+#define EHC_TRACE_RUNS  3
+
+typedef struct {
+  UINT32    Us;
+  UINT32    PortSc;
+} EHC_TRACE_POINT;
+
+STATIC EHC_TRACE_POINT  mEhcTrace[2][EHC_TRACE_MAX];
+STATIC UINTN            mEhcTraceCount[2];
+STATIC UINTN            mEhcTraceChanges[2];
+STATIC UINT32           mEhcTraceEndUs[2];
+STATIC UINT32           mEhcTraceEndVal[2];
+STATIC UINT64           mEhcTraceStart;
+STATIC BOOLEAN          mEhcTraceOn;
+STATIC UINTN            mEhcTraceRuns;
+STATIC UINTN            mEhcRetryLogs;
+
 //
 // Two arrays used to translate the EHCI port state (change)
 // to the UEFI protocol's port state (change).
@@ -301,6 +334,189 @@ EhcSetState (
 }
 
 /**
+  Microseconds since the traced port reset started.
+**/
+STATIC
+UINT32
+EhcTraceNowUs (
+  VOID
+  )
+{
+  return (UINT32)DivU64x32 (GetTimeInNanoSecond (GetPerformanceCounter () - mEhcTraceStart), 1000);
+}
+
+/**
+  Record every PORTSC change for DurationUs microseconds.
+**/
+STATIC
+VOID
+EhcTraceSample (
+  IN USB2_HC_DEV  *Ehc,
+  IN UINT32       Offset,
+  IN UINTN        Phase,
+  IN UINT32       DurationUs
+  )
+{
+  UINT32  Last;
+  UINT32  Value;
+  UINT32  Now;
+  UINT32  End;
+
+  Last = 0xFFFFFFFF;
+  Now  = EhcTraceNowUs ();
+  End  = Now + DurationUs;
+
+  do {
+    Value = EhcReadOpReg (Ehc, Offset);
+    Now   = EhcTraceNowUs ();
+    if (Value != Last) {
+      Last = Value;
+      mEhcTraceChanges[Phase]++;
+      if (mEhcTraceCount[Phase] < EHC_TRACE_MAX) {
+        mEhcTrace[Phase][mEhcTraceCount[Phase]].Us     = Now;
+        mEhcTrace[Phase][mEhcTraceCount[Phase]].PortSc = Value;
+        mEhcTraceCount[Phase]++;
+      }
+    }
+  } while (Now < End);
+
+  mEhcTraceEndUs[Phase]  = Now;
+  mEhcTraceEndVal[Phase] = Value;
+}
+
+/**
+  Print the trace: "time in us since PR was set : PORTSC", five per line.
+**/
+STATIC
+VOID
+EhcTraceDump (
+  VOID
+  )
+{
+  CHAR8  Line[96];
+  UINTN  Len;
+  UINTN  Phase;
+  UINTN  Index;
+
+  for (Phase = 0; Phase < 2; Phase++) {
+    DEBUG ((
+      DEBUG_ERROR,
+      "EhcTrace %a: %u changes, last +%uus %08x\n",
+      (Phase == 0) ? "in reset" : "after PR=0",
+      (UINT32)mEhcTraceChanges[Phase],
+      mEhcTraceEndUs[Phase],
+      mEhcTraceEndVal[Phase]
+      ));
+
+    Len = 0;
+    for (Index = 0; Index < mEhcTraceCount[Phase]; Index++) {
+      Len += AsciiSPrint (
+               Line + Len,
+               sizeof (Line) - Len,
+               " %u:%08x",
+               mEhcTrace[Phase][Index].Us,
+               mEhcTrace[Phase][Index].PortSc
+               );
+      if (((Index % 5) == 4) || ((Index + 1) == mEhcTraceCount[Phase])) {
+        DEBUG ((DEBUG_ERROR, "%a\n", Line));
+        Len = 0;
+      }
+    }
+  }
+}
+
+/**
+  ChipIdea: finish a root port reset after PR was cleared.
+
+  Waits for the reset to end (tracing it for the first resets), logs the
+  port and PHY state, and if the device is still connected but the port did
+  not enable, resets it again: once the same way, then with PORTSC.PFSC (no
+  high-speed chirp, full speed only) so a device whose HS handshake fails
+  can still work at full speed.
+**/
+STATIC
+VOID
+EhcChipIdeaFinishReset (
+  IN USB2_HC_DEV  *Ehc,
+  IN UINT32       Offset
+  )
+{
+  UINT32   State;
+  UINTN    Attempt;
+  UINTN    Wait;
+  BOOLEAN  Retried;
+
+  if (mEhcTraceOn) {
+    EhcTraceSample (Ehc, Offset, 1, 20 * EHC_1_MILLISECOND);
+  } else {
+    for (Wait = 0; Wait < 100; Wait++) {
+      if ((EhcReadOpReg (Ehc, Offset) & PORTSC_RESET) == 0) {
+        break;
+      }
+
+      gBS->Stall (100);
+    }
+
+    gBS->Stall (5 * EHC_1_MILLISECOND);
+  }
+
+  if (mEhcTraceOn) {
+    mEhcTraceOn = FALSE;
+    EhcTraceDump ();
+  }
+
+  EhcChipIdeaLogPort (Ehc, "after reset");
+
+  Retried = FALSE;
+  for (Attempt = 1; Attempt <= 2; Attempt++) {
+    State = EhcReadOpReg (Ehc, Offset);
+    if (((State & PORTSC_CONN) == 0) || ((State & PORTSC_ENABLED) != 0)) {
+      break;
+    }
+
+    Retried = TRUE;
+    State  &= ~(UINT32)(PORTSC_CHANGE_MASK | PORTSC_ENABLED);
+    if (Attempt == 2) {
+      State |= CI_PORTSC_PFSC;
+    }
+
+    EhcWriteOpReg (Ehc, Offset, State | PORTSC_RESET);
+    gBS->Stall (50 * EHC_1_MILLISECOND);
+    State = EhcReadOpReg (Ehc, Offset) & ~(UINT32)(PORTSC_CHANGE_MASK | PORTSC_RESET);
+    EhcWriteOpReg (Ehc, Offset, State);
+
+    for (Wait = 0; Wait < 100; Wait++) {
+      if ((EhcReadOpReg (Ehc, Offset) & PORTSC_RESET) == 0) {
+        break;
+      }
+
+      gBS->Stall (100);
+    }
+
+    gBS->Stall (5 * EHC_1_MILLISECOND);
+    if (mEhcRetryLogs < 8) {
+      mEhcRetryLogs++;
+      DEBUG ((
+        DEBUG_ERROR,
+        "EhcPort retry %u%a: portsc %08x\n",
+        (UINT32)Attempt,
+        (Attempt == 2) ? " (full speed only)" : "",
+        EhcReadOpReg (Ehc, Offset)
+        ));
+    }
+  }
+
+  //
+  // Our own extra resets make the device drop off and come back; do not
+  // let those connect/enable changes start another enumeration.
+  //
+  State = EhcReadOpReg (Ehc, Offset);
+  if (Retried && ((State & PORTSC_CONN) != 0)) {
+    EhcWriteOpReg (Ehc, Offset, (State & ~(UINT32)PORTSC_OVERCUR_CHANGE) | PORTSC_CONN_CHANGE | PORTSC_ENABLE_CHANGE);
+  }
+}
+
+/**
   Retrieves the current status of a USB root hub port.
 
   @param  This                  This EFI_USB2_HC_PROTOCOL instance.
@@ -490,10 +706,28 @@ EhcSetRootHubPortFeature (
       //
       // Set one to PortReset bit must also set zero to PortEnable bit
       //
-      EhcChipIdeaLogPort (Ehc, "before reset");
+      if (FixedPcdGetBool (PcdUsbEhciChipIdeaQuirk)) {
+        EhcChipIdeaLogPort (Ehc, "before reset");
+        //
+        // Every new reset may negotiate high speed again.
+        //
+        State &= ~(UINT32)CI_PORTSC_PFSC;
+        mEhcTraceOn = (BOOLEAN)(mEhcTraceRuns < EHC_TRACE_RUNS);
+        if (mEhcTraceOn) {
+          mEhcTraceRuns++;
+          ZeroMem (mEhcTraceCount, sizeof (mEhcTraceCount));
+          ZeroMem (mEhcTraceChanges, sizeof (mEhcTraceChanges));
+        }
+      }
+
       State |= PORTSC_RESET;
       State &= ~PORTSC_ENABLED;
+      mEhcTraceStart = GetPerformanceCounter ();
       EhcWriteOpReg (Ehc, Offset, State);
+      if (mEhcTraceOn) {
+        EhcTraceSample (Ehc, Offset, 0, 20 * EHC_1_MILLISECOND);
+      }
+
       break;
 
     case EfiUsbPortPower:
@@ -593,24 +827,12 @@ EhcClearRootHubPortFeature (
       //
       // Clear PORT_RESET means clear the reset signal.
       //
-      EhcChipIdeaLogPort (Ehc, "end of reset");
       State &= ~PORTSC_RESET;
       EhcWriteOpReg (Ehc, Offset, State);
       if (FixedPcdGetBool (PcdUsbEhciChipIdeaQuirk)) {
-        //
-        // Diagnostic: the port state once the reset (and HS chirp) is over.
-        //
-        UINTN  Wait;
-
-        for (Wait = 0; Wait < 100; Wait++) {
-          if ((EhcReadOpReg (Ehc, Offset) & PORTSC_RESET) == 0) {
-            break;
-          }
-          gBS->Stall (100);
-        }
-        gBS->Stall (5000);
-        EhcChipIdeaLogPort (Ehc, "after reset");
+        EhcChipIdeaFinishReset (Ehc, Offset);
       }
+
       break;
 
     case EfiUsbPortOwner:

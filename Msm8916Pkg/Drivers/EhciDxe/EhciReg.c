@@ -123,6 +123,44 @@ EhcChipIdeaLogPort (
     ));
 }
 
+/*
+  Samsung's PHY tuning for this board (qcom,hsusb-otg-phy-init-seq in the
+  stock T550 device tree): ULPI parameter override registers 0x80-0x83.
+*/
+STATIC CONST UINT8  mEhcPhyTuning[4] = { 0x44, 0x6F, 0x24, 0x13 };
+
+/**
+  PHY power-on reset, as Linux ci_hdrc_msm_por_reset() does it: HS_PHY_CTRL
+  (vendor base + 0x240) bit 0 for at least 10 us.  The PHY takes the ULPI
+  parameter override registers only at POR (Qualcomm phy-msm-usb.c: "It is
+  required to reset USB PHY after programming the USB PHY Override
+  registers to get the new values into effect").
+
+  @return Milliseconds until the PHY answered on ULPI again, or -1.
+**/
+STATIC
+INT32
+EhcChipIdeaPhyPor (
+  IN UINTN  Vendor,
+  IN UINTN  Op
+  )
+{
+  INT32  Ms;
+
+  MmioOr32 (Vendor + 0x240, BIT0);
+  gBS->Stall (12);
+  MmioAnd32 (Vendor + 0x240, (UINT32)~BIT0);
+
+  for (Ms = 1; Ms <= 20; Ms++) {
+    gBS->Stall (1000);
+    if (EhcChipIdeaUlpiRead (Op, 0x00) >= 0) {
+      return Ms;
+    }
+  }
+
+  return -1;
+}
+
 STATIC
 VOID
 EhcChipIdeaPostReset (
@@ -134,6 +172,10 @@ EhcChipIdeaPostReset (
   UINTN    Op;
   UINT32   HcCap;
   UINTN    ModeOffset;
+  UINTN    Index;
+  INT32    PorMs;
+  INT32    Tuning[4];
+  BOOLEAN  TuningLost;
 
   if (!FixedPcdGetBool (PcdUsbEhciChipIdeaQuirk)) {
     return;
@@ -149,22 +191,64 @@ EhcChipIdeaPostReset (
   gBS->Stall (10000);
 
   /*
-   * Select the ULPI transceiver.  Host-mode PHY setup as Linux does it
-   * (phy-qcom-usb-hs set_mode(HOST), ci_hdrc_msm reset event): VBUS valid
-   * not forced in the PHY, OTG comparators off, TX_PKT_EN_CLR_FIX cleared,
-   * session valid from software.
+   * Linux order (ehci_reset + tdi_reset, then the ci_hdrc_msm reset
+   * event): ULPI transceiver, host mode with streaming disabled (SDIS,
+   * bit 4: downstream ehci-msm writes USBMODE = 0x13, Linux ci_hdrc_msm sets
+   * CI_HDRC_DISABLE_STREAMING), then the PHY tuning and a PHY power-on reset
+   * so the PHY really uses it.  Until v0.51 the tuning was written but never
+   * latched, so the PHY ran on its power-up defaults (44 63 0B 13).
    */
   MmioAndThenOr32 (Op + 0x44, (UINT32)~CI_PORTSC_PTS_MASK, CI_PORTSC_PTS_ULPI);
-  EhcChipIdeaUlpiWrite (Op, 0x98, BIT0 | BIT1);   /* MISC_A_CLR: VBUSVLDEXT(SEL) */
-  EhcChipIdeaUlpiWrite (Op, 0x89, BIT0);          /* PWR_CLK_MNG_SET: OTG_COMP_DISABLE */
+  MmioAndThenOr32 (Op + ModeOffset, (UINT32)~USBMODE_CM_MASK, USBMODE_CM_HOST | BIT4);
+
+  for (Index = 0; Index < 4; Index++) {
+    EhcChipIdeaUlpiWrite (Op, (UINT8)(0x80 + Index), mEhcPhyTuning[Index]);
+  }
+
+  PorMs      = EhcChipIdeaPhyPor (Vendor, Op);
+  TuningLost = FALSE;
+  for (Index = 0; Index < 4; Index++) {
+    Tuning[Index] = EhcChipIdeaUlpiRead (Op, (UINT8)(0x80 + Index));
+    if (Tuning[Index] != mEhcPhyTuning[Index]) {
+      TuningLost = TRUE;
+    }
+  }
+
+  if (TuningLost) {
+    for (Index = 0; Index < 4; Index++) {
+      EhcChipIdeaUlpiWrite (Op, (UINT8)(0x80 + Index), mEhcPhyTuning[Index]);
+    }
+  }
+
+  DEBUG ((
+    DEBUG_ERROR,
+    "EhcChipIdea: PHY POR, ULPI back after %d ms, tuning after POR %02x %02x %02x %02x%a\n",
+    PorMs,
+    (UINT32)Tuning[0] & 0xFF,
+    (UINT32)Tuning[1] & 0xFF,
+    (UINT32)Tuning[2] & 0xFF,
+    (UINT32)Tuning[3] & 0xFF,
+    TuningLost ? " (lost, rewritten)" : ""
+    ));
+
+  /*
+   * VBUS valid and session valid from software, as lk2nd's working fastboot
+   * USB does it (target_usb_init: ULPI MISC_A VBUSVLDEXTSEL|VBUSVLDEXT,
+   * GENCONFIG_2 bit 7, USBCMD bit 25).  The PHY's own VBUS input sees
+   * nothing on this board (ULPI USB_INT_STS 0x18: session end, no VBUS
+   * valid), and without the override a low-speed keyboard's port never
+   * enabled (v0.51).  GENCONFIG_2 ULPI_TX_PKT_EN_CLR_FIX cleared as Linux
+   * does for a ULPI (non-HSIC) PHY.
+   */
+  EhcChipIdeaUlpiWrite (Op, 0x97, BIT0 | BIT1);   /* MISC_A_SET: VBUSVLDEXT(SEL) */
   MmioAnd32 (Vendor + 0xA0, (UINT32)~BIT19);      /* GENCONFIG_2: ULPI_TX_PKT_EN_CLR_FIX */
   MmioOr32 (Vendor + 0xA0, BIT7);                 /* GENCONFIG_2: SESS_VLD_CTRL_EN */
   MmioOr32 (Op + 0x00, BIT25);                    /* USBCMD: SESS_VLD_CTRL */
 
   /* Host-side ULPI terminations: no device pull-up, keep the PHY awake. */
+  EhcChipIdeaUlpiWrite (Op, 0x0B, BIT1 | BIT2);   /* OTG_CTRL_SET: D+/D- pulldown */
   EhcChipIdeaUlpiWrite (Op, 0x06, BIT2);          /* FUNC_CTRL_CLR: TermSelect */
   EhcChipIdeaUlpiWrite (Op, 0x05, BIT6);          /* FUNC_CTRL_SET: SuspendM */
-  EhcChipIdeaUlpiWrite (Op, 0x0B, BIT1 | BIT2);   /* OTG_CTRL_SET: D+/D- pulldown */
 
   /* Bus setup from the vendor init sequence. */
   MmioWrite32 (Vendor + 0x90, 0);                 /* SBUSCFG */
@@ -176,11 +260,11 @@ EhcChipIdeaPostReset (
   MmioAnd32 (Vendor + 0x9C, (UINT32)~BIT4);
 
   /*
-   * Host mode (CM=3) with streaming disabled (SDIS, bit 4): the MSM USB
-   * core needs it (downstream ehci-msm writes USBMODE = 0x13, Linux
-   * ci_hdrc_msm sets CI_HDRC_DISABLE_STREAMING).
+   * USBCMD as Linux ehci_init/ci_platform_configure leave it: interrupt
+   * threshold 1 microframe (ChipIdea resets to 8), asynchronous schedule
+   * park mode off (ASPE bit 11, ASP bits 9:8).
    */
-  MmioAndThenOr32 (Op + ModeOffset, (UINT32)~USBMODE_CM_MASK, USBMODE_CM_HOST | BIT4);
+  MmioAndThenOr32 (Op + 0x00, (UINT32)~(0xFF0000U | BIT11 | BIT9 | BIT8), BIT16);
 
   /* Power the root port and bring the PHY out of suspend/low power. */
   MmioAnd32 (Op + 0x44, (UINT32)~(CI_PORTSC_PHCD | CI_PORTSC_SUSPEND));
@@ -197,14 +281,14 @@ EhcChipIdeaPostReset (
 
   DEBUG ((
     DEBUG_ERROR,
-    "EhcChipIdea: cap=%08x op=%08x mode=%08x cmd=%08x portsc=%08x sts=%08x ttctrl=%08x\n",
-    (UINT32)Cap,
-    (UINT32)Op,
+    "EhcChipIdea: mode=%08x cmd=%08x portsc=%08x sts=%08x ttctrl=%08x gencfg2=%08x miscA=%02x\n",
     MmioRead32 (Op + ModeOffset),
     MmioRead32 (Op),
     MmioRead32 (Op + 0x44),
     MmioRead32 (Op + 0x04),
-    MmioRead32 (Op + 0x1C)
+    MmioRead32 (Op + 0x1C),
+    MmioRead32 (Vendor + 0xA0),
+    (UINT32)EhcChipIdeaUlpiRead (Op, 0x96) & 0xFF
     ));
 }
 
@@ -899,6 +983,26 @@ EhcInitHC (
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_ERROR, "EhcInitHC: failed to enable async schedule\n"));
     return Status;
+  }
+
+  if (FixedPcdGetBool (PcdUsbEhciChipIdeaQuirk)) {
+    //
+    // The frame timer runs from the PHY's 60 MHz ULPI clock: 8 microframes
+    // per millisecond if the PHY clock is right.
+    //
+    UINT32  Frame0;
+    UINT32  Frame1;
+
+    Frame0 = EhcReadOpReg (Ehc, EHC_FRINDEX_OFFSET);
+    gBS->Stall (10 * EHC_1_MILLISECOND);
+    Frame1 = EhcReadOpReg (Ehc, EHC_FRINDEX_OFFSET);
+    DEBUG ((
+      DEBUG_ERROR,
+      "EhcInitHC: FRINDEX +%u in 10 ms (80 expected), cmd=%08x sts=%08x\n",
+      (Frame1 - Frame0) & 0x3FFF,
+      EhcReadOpReg (Ehc, EHC_USBCMD_OFFSET),
+      EhcReadOpReg (Ehc, EHC_USBSTS_OFFSET)
+      ));
   }
 
   return EFI_SUCCESS;

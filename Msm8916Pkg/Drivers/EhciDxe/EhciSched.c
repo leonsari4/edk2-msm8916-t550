@@ -680,19 +680,24 @@ EhcLogStuckTransfer (
   UINT32        *Qh;
   EHC_QTD       *Qtd;
   UINT32        Frame0;
+  UINT32        Frame1;
 
   if (mStuckLogs >= 4) {
     return;
   }
 
   mStuckLogs++;
+  //
+  // Both FRINDEX reads before any printing: the console is slow.
+  //
   Frame0 = EhcReadOpReg (Ehc, EHC_FRINDEX_OFFSET);
   gBS->Stall (2000);
+  Frame1 = EhcReadOpReg (Ehc, EHC_FRINDEX_OFFSET);
 
   Qh = (UINT32 *)&Urb->Qh->QhHw;
   DEBUG ((
     DEBUG_ERROR,
-    "Ehc: stuck dev %u ep %u: QH %08x %08x %08x cur %08x next %08x tok %08x\n",
+    "Ehc: stuck dev %u ep %u: QH %08x %08x %08x cur %08x next %08x alt %08x tok %08x\n",
     (UINT32)Urb->Ep.DevAddr,
     (UINT32)Urb->Ep.EpAddr,
     Qh[0],
@@ -700,22 +705,34 @@ EhcLogStuckTransfer (
     Qh[2],
     Qh[3],
     Qh[4],
+    Qh[5],
     Qh[6]
+    ));
+  //
+  // ChipIdea TXFILLTUNING (op + 0x24) bits 12:8 count scheduler back-offs:
+  // transactions that did not fit in the rest of the (micro)frame.
+  //
+  DEBUG ((
+    DEBUG_ERROR,
+    "Ehc: stuck txfill %08x burst %08x ttctrl %08x\n",
+    EhcReadOpReg (Ehc, 0x24),
+    EhcReadOpReg (Ehc, 0x20),
+    EhcReadOpReg (Ehc, 0x1C)
     ));
 
   if (!IsListEmpty (&Urb->Qh->Qtds)) {
     Qtd = EFI_LIST_CONTAINER (Urb->Qh->Qtds.ForwardLink, EHC_QTD, QtdList);
     DEBUG ((
       DEBUG_ERROR,
-      "Ehc: stuck first qTD tok %08x, cmd %08x sts %08x frindex %x->%x async %08x portsc %08x\n",
+      "Ehc: stuck first qTD tok %08x, cmd %08x sts %08x frindex +%u in 2 ms async %08x portsc %08x\n",
       ((UINT32 *)&Qtd->QtdHw)[2],
       EhcReadOpReg (Ehc, EHC_USBCMD_OFFSET),
       EhcReadOpReg (Ehc, EHC_USBSTS_OFFSET),
-      Frame0,
-      EhcReadOpReg (Ehc, EHC_FRINDEX_OFFSET),
+      (Frame1 - Frame0) & 0x3FFF,
       EhcReadOpReg (Ehc, EHC_ASYNC_HEAD_OFFSET),
       EhcReadOpReg (Ehc, EHC_PORT_STAT_OFFSET)
       ));
+    EhcChipIdeaLogPort (Ehc, "stuck");
   }
 }
 

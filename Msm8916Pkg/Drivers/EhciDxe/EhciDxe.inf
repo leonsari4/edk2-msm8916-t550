@@ -74,6 +74,8 @@
   PcdLib
   ReportStatusCodeLib
   IoLib
+  PrintLib
+  TimerLib
 
 [Guids]
   gEfiEventExitBootServicesGuid                 ## SOMETIMES_CONSUMES ## Event
