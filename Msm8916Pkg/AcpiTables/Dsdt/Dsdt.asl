@@ -1,4 +1,4 @@
-DefinitionBlock("DSDT.AML", "DSDT", 0x02, "QCOMM ", "MSM8916 ", 4)
+DefinitionBlock("DSDT.AML", "DSDT", 0x02, "QCOMM ", "MSM8916 ", 5)
 {
 	/* CPU */
 	Scope(\_SB_)
@@ -295,6 +295,29 @@ DefinitionBlock("DSDT.AML", "DSDT", 0x02, "QCOMM ", "MSM8916 ", 4)
 				}
 			})
 			Return (RBUF) /* \_SB_.SDC1._CRS.RBUF */
+		}
+
+		/*
+		 * The SD card, described like the eMMC under SDC1: the memory
+		 * device (_ADR 8) in slot 0, not removable.  The slot's card
+		 * detect is TLMM GPIO 38, which Windows cannot read (no GPIO
+		 * driver), and the controller's own card-detect input is not
+		 * wired, so as a removable slot sdbus never sees the card.  As a
+		 * fixed device it is set up at boot and shows up as a fixed disk,
+		 * which Windows Setup can also install to.  The card is not
+		 * hot-pluggable in Windows.
+		 */
+		Device (CARD)
+		{
+			Method (_ADR, 0, NotSerialized)  // _ADR: Address
+			{
+				Return (0x08)
+			}
+
+			Method (_RMV, 0, NotSerialized)  // _RMV: Removal Status
+			{
+				Return (Zero)
+			}
 		}
 
 		Method (_DIS, 0, NotSerialized)  // _DIS: Disable Device

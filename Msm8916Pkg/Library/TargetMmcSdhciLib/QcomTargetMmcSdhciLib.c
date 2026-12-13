@@ -140,6 +140,60 @@ STATIC VOID EnableSdRegulators(VOID)
   return;
 }
 
+/*
+ * Windows drives this controller with its inbox sdbus (ACPI QCOM2466, "8974
+ * Std" mode). sdbus knows nothing about the MSM power IRQ or the PMIC, so it
+ * cannot move the SD pads and vqmmc (L12) to 1.8 V. If CAPABILITIES_1 offers
+ * SDR50/SDR104/DDR50 it asks the card for UHS-I: the card switches its I/O
+ * to 1.8 V (CMD11) while the pads stay at 2.95 V, and it stays that way until
+ * a power cycle, which sdbus cannot do either (L11 stays on). So the card is
+ * lost. Hide UHS-I so Windows uses 3 V signalling at up to 50 MHz, as this
+ * driver does.
+ *
+ * VENDOR_SPEC_CAPABILITIES1 (SDHCI base + 0x120) drives CAPABILITIES_1 and
+ * is kept across the SDHCI software reset Windows does (the MSM8916 vendor
+ * kernel writes it before sdhci_add_host() for the same purpose). Its top
+ * byte drives the spec version in HOST_VERSION, so that byte is carried
+ * over (as the vendor kernel does). If the read-back is not as expected the
+ * old capabilities are written back.
+ */
+#define SDHCI_CAPS1_REG                0x044
+#define SDHCI_SLOT_INT_VERSION_REG     0x0FC  /* 15:0 SLOT_INT_STATUS, 31:16 HOST_VERSION */
+#define SDCC_VENDOR_SPEC_CAPABILITIES1 0x120
+#define SDHCI_CAPS1_UHS_MASK           0x7    /* SDR50 | SDR104 | DDR50 */
+
+STATIC VOID HideSdUhsModes(VOID)
+{
+  UINTN  Base    = MSM_SDC2_SDHCI_BASE;
+  UINT32 Caps1   = readl(Base + SDHCI_CAPS1_REG);
+  UINT32 Version = readl(Base + SDHCI_SLOT_INT_VERSION_REG) >> 16;
+  UINT32 Vendor  = readl(Base + SDCC_VENDOR_SPEC_CAPABILITIES1);
+  UINT32 Keep    = (Caps1 & 0x00FFFFFF) | ((Version & 0xFF) << 24);
+  UINT32 NewCaps1;
+  UINT32 NewVersion;
+
+  if ((Caps1 & SDHCI_CAPS1_UHS_MASK) == 0) {
+    DEBUG((EFI_D_ERROR, "SD: caps1 %08x, no UHS-I to hide\n", Caps1));
+    return;
+  }
+
+  writel(Keep & ~(UINT32)SDHCI_CAPS1_UHS_MASK, Base + SDCC_VENDOR_SPEC_CAPABILITIES1);
+
+  NewCaps1   = readl(Base + SDHCI_CAPS1_REG);
+  NewVersion = readl(Base + SDHCI_SLOT_INT_VERSION_REG) >> 16;
+
+  if (((NewCaps1 & SDHCI_CAPS1_UHS_MASK) != 0) || (NewVersion != Version)) {
+    writel(Keep, Base + SDCC_VENDOR_SPEC_CAPABILITIES1);
+    DEBUG((EFI_D_ERROR,
+           "SD: UHS-I hide failed (caps1 %08x->%08x, version %04x->%04x, vendor %08x), restored\n",
+           Caps1, NewCaps1, Version, NewVersion, Vendor));
+    return;
+  }
+
+  DEBUG((EFI_D_ERROR, "SD: UHS-I hidden for the OS, caps1 %08x->%08x, version %04x, vendor was %08x\n",
+         Caps1, NewCaps1, Version, Vendor));
+}
+
 STATIC VOID InitSdCard(INIT_SLOT_CB InitSlot)
 {
   struct mmc_config_data config = {0};
@@ -164,7 +218,11 @@ STATIC VOID InitSdCard(INIT_SLOT_CB InitSlot)
 
   if (InitSlot(&config) == NULL) {
     DEBUG((EFI_D_ERROR, "Can't initialize SD card (mmc slot %u)\n", MMC_SLOT_SD));
+    return;
   }
+
+  /* Only now: the slot's clocks are known to be on */
+  HideSdUhsModes();
 }
 
 VOID LibQcomTargetMmcSdhciInit(INIT_SLOT_CB InitSlot)
