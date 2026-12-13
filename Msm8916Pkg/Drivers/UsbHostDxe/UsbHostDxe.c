@@ -182,6 +182,9 @@ STATIC CONST UINT8 mPhyInitSeq[][2] = {
 #define   ULPI_CHG_DET_ALL         0x3F
 #define ULPI_MISC_A                0x96
 #define ULPI_MISC_A_SET            0x97
+#define ULPI_MISC_A_CLR            0x98
+#define ULPI_PWR_CLK_MNG_SET       0x89 /* PWR_CLK_MNG (0x88) set */
+#define   ULPI_PWR_OTG_COMP_DISABLE BIT0
 #define   ULPI_MISC_A_VBUSVLDEXT   BIT0
 #define   ULPI_MISC_A_VBUSVLDEXTSEL BIT1
 
@@ -963,6 +966,34 @@ SelfTest (
  * ULPI PHY on a controller reset, so this whole sequence belongs together
  * (Linux redoes it on every CI_HDRC_CONTROLLER_RESET_EVENT).
  */
+/*
+ * Host-mode PHY/controller setup, as Linux does it on MSM8916 when the
+ * port is a host (phy-qcom-usb-hs set_mode(HOST) with an extcon, and
+ * ci_hdrc_msm CONTROLLER_RESET_EVENT):
+ *  - ULPI MISC_A: clear VBUSVLDEXTSEL and VBUSVLDEXT (forcing VBUS valid
+ *    is the device-mode setup used by lk2nd's fastboot);
+ *  - ULPI PWR_CLK_MNG: OTG comparators off;
+ *  - GENCONFIG_2: ULPI_TX_PKT_EN_CLR_FIX cleared (Linux, non-HSIC);
+ *  - session valid from software (GENCONFIG_2 bit 7 + USBCMD bit 25).
+ */
+STATIC EFI_STATUS
+ConfigureHostPhy (
+  VOID
+  )
+{
+  EFI_STATUS Status;
+
+  Status = UlpiWrite(ULPI_MISC_A_CLR, ULPI_MISC_A_VBUSVLDEXTSEL | ULPI_MISC_A_VBUSVLDEXT);
+  if (EFI_ERROR(Status)) {
+    return Status;
+  }
+  UlpiWrite(ULPI_PWR_CLK_MNG_SET, ULPI_PWR_OTG_COMP_DISABLE);
+  MmioAnd32(USB_GENCONFIG_2, ~(UINT32)GENCONFIG_2_ULPI_TX_PKT_EN_CLR_FIX);
+  MmioOr32(USB_GENCONFIG_2, GENCONFIG_2_SESS_VLD_CTRL_EN);
+  MmioOr32(mOp + OP_USBCMD, USBCMD_SESS_VLD_CTRL);
+  return EFI_SUCCESS;
+}
+
 STATIC EFI_STATUS
 ResetAndConfigure (
   IN BOOLEAN  Lpm
@@ -993,13 +1024,11 @@ ResetAndConfigure (
    * as does Linux ci_hdrc_msm when VBUS comes from an extcon. We supply VBUS
    * from the SM5703 boost, so claiming it is valid is the truth.
    */
-  Status = UlpiWrite(ULPI_MISC_A_SET, ULPI_MISC_A_VBUSVLDEXTSEL | ULPI_MISC_A_VBUSVLDEXT);
+  Status = ConfigureHostPhy();
   if (EFI_ERROR(Status)) {
     DEBUG((EFI_D_ERROR, "UsbHost: ULPI write failed: %r (PHY unpowered?)\n", Status));
     return Status;
   }
-  MmioOr32(USB_GENCONFIG_2, GENCONFIG_2_SESS_VLD_CTRL_EN);
-  MmioOr32(mOp + OP_USBCMD, USBCMD_SESS_VLD_CTRL);
 
   UlpiApplyTuning();
 
@@ -1101,10 +1130,8 @@ EhciChipIdeaInit (
   }
 
   MmioOr32(mOp + OP_PORTSC, PORTSC_PP);
-  UlpiWrite(ULPI_MISC_A_SET, ULPI_MISC_A_VBUSVLDEXTSEL | ULPI_MISC_A_VBUSVLDEXT);
+  ConfigureHostPhy();
   UlpiWrite(ULPI_OTG_CTRL_SET, ULPI_OTG_DP_PULLDOWN | ULPI_OTG_DM_PULLDOWN);
-  MmioOr32(USB_GENCONFIG_2, GENCONFIG_2_SESS_VLD_CTRL_EN);
-  MmioOr32(mOp + OP_USBCMD, USBCMD_SESS_VLD_CTRL);
   UlpiWrite(ULPI_FUNC_CTRL_CLR, ULPI_FUNC_TERMSELECT);
   UlpiWrite(ULPI_FUNC_CTRL_SET, ULPI_FUNC_SUSPENDM);
   UlpiApplyTuning();

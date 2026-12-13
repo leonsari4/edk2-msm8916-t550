@@ -60,6 +60,70 @@ EhcChipIdeaUlpiWrite (
 }
 
 STATIC
+INT32
+EhcChipIdeaUlpiRead (
+  IN UINTN  OpBase,
+  IN UINT8  Reg
+  )
+{
+  UINTN  Viewport = OpBase + 0x30;
+  UINTN  Timeout;
+
+  MmioWrite32 (Viewport, BIT31);
+  for (Timeout = 0; Timeout < 10000; Timeout++) {
+    if ((MmioRead32 (Viewport) & BIT31) == 0) {
+      break;
+    }
+    gBS->Stall (1);
+  }
+  if (Timeout == 10000) {
+    return -1;
+  }
+
+  MmioWrite32 (Viewport, BIT30 | ((UINT32)Reg << 16));
+  for (Timeout = 0; Timeout < 10000; Timeout++) {
+    if ((MmioRead32 (Viewport) & BIT30) == 0) {
+      return (INT32)((MmioRead32 (Viewport) >> 8) & 0xFF);
+    }
+    gBS->Stall (1);
+  }
+  return -1;
+}
+
+/**
+  Diagnostic: root port and ULPI PHY state (ChipIdea only, a few times).
+**/
+VOID
+EhcChipIdeaLogPort (
+  IN USB2_HC_DEV  *Ehc,
+  IN CONST CHAR8  *Tag
+  )
+{
+  STATIC UINTN  mPortLogs = 0;
+  UINTN         Op;
+
+  if (!FixedPcdGetBool (PcdUsbEhciChipIdeaQuirk) || (mPortLogs >= 12)) {
+    return;
+  }
+
+  mPortLogs++;
+  Op = (UINTN)FixedPcdGet32 (PcdUsbEhciVendorBase) + 0x100 + Ehc->CapLen;
+  DEBUG ((
+    DEBUG_ERROR,
+    "EhcPort %a: portsc %08x sts %08x | ulpi func %02x ifc %02x otg %02x intsts %02x line %02x miscA %02x\n",
+    Tag,
+    MmioRead32 (Op + 0x44),
+    MmioRead32 (Op + 0x04),
+    (UINT32)EhcChipIdeaUlpiRead (Op, 0x04) & 0xFF,
+    (UINT32)EhcChipIdeaUlpiRead (Op, 0x07) & 0xFF,
+    (UINT32)EhcChipIdeaUlpiRead (Op, 0x0A) & 0xFF,
+    (UINT32)EhcChipIdeaUlpiRead (Op, 0x13) & 0xFF,
+    (UINT32)EhcChipIdeaUlpiRead (Op, 0x15) & 0xFF,
+    (UINT32)EhcChipIdeaUlpiRead (Op, 0x96) & 0xFF
+    ));
+}
+
+STATIC
 VOID
 EhcChipIdeaPostReset (
   IN USB2_HC_DEV  *Ehc
@@ -84,10 +148,17 @@ EhcChipIdeaPostReset (
   /* The ULPI PHY needs a moment after the controller reset. */
   gBS->Stall (10000);
 
-  /* Select the ULPI transceiver and claim a valid VBUS session. */
+  /*
+   * Select the ULPI transceiver.  Host-mode PHY setup as Linux does it
+   * (phy-qcom-usb-hs set_mode(HOST), ci_hdrc_msm reset event): VBUS valid
+   * not forced in the PHY, OTG comparators off, TX_PKT_EN_CLR_FIX cleared,
+   * session valid from software.
+   */
   MmioAndThenOr32 (Op + 0x44, (UINT32)~CI_PORTSC_PTS_MASK, CI_PORTSC_PTS_ULPI);
-  EhcChipIdeaUlpiWrite (Op, 0x97, BIT0 | BIT1);   /* MISC_A_SET: VBUSVLDEXT */
-  MmioOr32 (Vendor + 0xA0, BIT7);                 /* GENCONFIG_2: SESS_VLD_CTRL */
+  EhcChipIdeaUlpiWrite (Op, 0x98, BIT0 | BIT1);   /* MISC_A_CLR: VBUSVLDEXT(SEL) */
+  EhcChipIdeaUlpiWrite (Op, 0x89, BIT0);          /* PWR_CLK_MNG_SET: OTG_COMP_DISABLE */
+  MmioAnd32 (Vendor + 0xA0, (UINT32)~BIT19);      /* GENCONFIG_2: ULPI_TX_PKT_EN_CLR_FIX */
+  MmioOr32 (Vendor + 0xA0, BIT7);                 /* GENCONFIG_2: SESS_VLD_CTRL_EN */
   MmioOr32 (Op + 0x00, BIT25);                    /* USBCMD: SESS_VLD_CTRL */
 
   /* Host-side ULPI terminations: no device pull-up, keep the PHY awake. */

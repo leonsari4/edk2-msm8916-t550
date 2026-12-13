@@ -81,6 +81,7 @@
   gEfiConsoleInDeviceGuid
   gEfiTtyTermGuid
   gUefiShellFileGuid
+  gEfiGlobalVariableGuid
 
 [Protocols]
   gEdkiiNonDiscoverableDeviceProtocolGuid

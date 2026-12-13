@@ -196,6 +196,7 @@ STATIC UINT32   mWidth;
 STATIC UINT32   mStride;           // pixels per scan line
 STATIC UINT32   mTop;              // first scan line of the strip
 STATIC UINT32   mHeight;           // strip height
+STATIC UINT32   mFullHeight;       // whole panel height
 STATIC BOOLEAN  mActive;
 //
 // TRUE until the boot manager starts something (ReadyToBoot or a firmware
@@ -1064,6 +1065,46 @@ MenuNavPoll (
   NavSendStep ();
 }
 
+/**
+  Pointer coordinates to panel pixels.  The maXTouch driver reports pixels
+  (Mode = panel size), ConSplitter's virtual pointer 0..0x10000; scale by
+  the protocol's own range so either works.
+**/
+STATIC
+VOID
+PointerToPixels (
+  IN  UINT64  X,
+  IN  UINT64  Y,
+  OUT UINT64  *Px,
+  OUT UINT64  *Py
+  )
+{
+  EFI_ABSOLUTE_POINTER_MODE  *Mode = mPointer->Mode;
+
+  if ((Mode != NULL) && (Mode->AbsoluteMaxX > Mode->AbsoluteMinX)) {
+    X   = (X > Mode->AbsoluteMinX) ? X - Mode->AbsoluteMinX : 0;
+    *Px = DivU64x64Remainder (MultU64x64 (X, mWidth),
+                              Mode->AbsoluteMaxX - Mode->AbsoluteMinX, NULL);
+  } else {
+    *Px = X;
+  }
+
+  if ((Mode != NULL) && (Mode->AbsoluteMaxY > Mode->AbsoluteMinY)) {
+    Y   = (Y > Mode->AbsoluteMinY) ? Y - Mode->AbsoluteMinY : 0;
+    *Py = DivU64x64Remainder (MultU64x64 (Y, mFullHeight),
+                              Mode->AbsoluteMaxY - Mode->AbsoluteMinY, NULL);
+  } else {
+    *Py = Y;
+  }
+
+  if (*Px >= mWidth) {
+    *Px = mWidth - 1;
+  }
+  if (*Py >= mFullHeight) {
+    *Py = mFullHeight - 1;
+  }
+}
+
 STATIC
 VOID
 EFIAPI
@@ -1076,6 +1117,8 @@ PollTouch (
   BOOLEAN                     Touching = mTouching;
   INTN                        Row;
   INTN                        Col;
+  UINT64                      Px;
+  UINT64                      Py;
   STATIC BOOLEAN              Repeat;
 
   if (!mActive) {
@@ -1086,7 +1129,13 @@ PollTouch (
     Touching = (BOOLEAN)((State.ActiveButtons & EFI_ABSP_TouchActive) != 0);
 
     if (Touching && !mTouching) {
-      if (HitTest (State.CurrentX, State.CurrentY, &Row, &Col)) {
+      PointerToPixels (State.CurrentX, State.CurrentY, &Px, &Py);
+      if (HitTest (Px, Py, &Row, &Col)) {
+        if (mTapLogs < 40) {
+          mTapLogs++;
+          DEBUG ((DEBUG_ERROR, "TouchKbd: key tap %u,%u -> row %d key %d\n",
+                  (UINT32)Px, (UINT32)Py, (INT32)Row, (INT32)Col));
+        }
         mPressedRow = Row;
         mPressedCol = Col;
         mHoldPolls  = 0;
@@ -1100,10 +1149,10 @@ PollTouch (
         // registered).
         //
         DEBUG ((DEBUG_ERROR, "TouchKbd: screen tap %u,%u -> boot menu\n",
-                (UINT32)State.CurrentX, (UINT32)State.CurrentY));
+                (UINT32)Px, (UINT32)Py));
         SendKey (SCAN_DOWN, CHAR_NULL, EFI_SHIFT_STATE_VALID);
-      } else if (State.CurrentY < mTop) {
-        MenuTap (State.CurrentX, State.CurrentY);
+      } else if (Py < mTop) {
+        MenuTap (Px, Py);
       }
     }
   }
@@ -1377,6 +1426,45 @@ OnExitBootServices (
   mActive = FALSE;
 }
 
+/**
+  The touch screen's own pointer (the handle with a device path), not
+  ConSplitter's virtual one.  Falls back to any pointer.
+**/
+STATIC
+EFI_ABSOLUTE_POINTER_PROTOCOL *
+FindTouchPointer (
+  VOID
+  )
+{
+  EFI_HANDLE                     *Handles = NULL;
+  UINTN                          Count    = 0;
+  UINTN                          Index;
+  EFI_ABSOLUTE_POINTER_PROTOCOL  *Pointer = NULL;
+
+  if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiAbsolutePointerProtocolGuid,
+                                           NULL, &Count, &Handles)))
+  {
+    for (Index = 0; Index < Count; Index++) {
+      if (DevicePathFromHandle (Handles[Index]) == NULL) {
+        continue;
+      }
+      if (!EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiAbsolutePointerProtocolGuid,
+                                           (VOID **)&Pointer)))
+      {
+        break;
+      }
+      Pointer = NULL;
+    }
+    FreePool (Handles);
+  }
+
+  if (Pointer == NULL) {
+    gBS->LocateProtocol (&gEfiAbsolutePointerProtocolGuid, NULL, (VOID **)&Pointer);
+  }
+
+  return Pointer;
+}
+
 STATIC
 EFI_GRAPHICS_OUTPUT_PROTOCOL *
 FindPanelGop (
@@ -1430,10 +1518,10 @@ TouchKeyboardDxeInitialize (
     return EFI_UNSUPPORTED;
   }
 
-  Status = gBS->LocateProtocol (&gEfiAbsolutePointerProtocolGuid, NULL, (VOID **)&mPointer);
-  if (EFI_ERROR (Status)) {
-    DEBUG ((DEBUG_ERROR, "TouchKbd: no touch screen: %r\n", Status));
-    return Status;
+  mPointer = FindTouchPointer ();
+  if (mPointer == NULL) {
+    DEBUG ((DEBUG_ERROR, "TouchKbd: no touch screen\n"));
+    return EFI_NOT_FOUND;
   }
 
   Status = gBS->LocateProtocol (&gPlatformKeypadPollProtocolGuid, NULL, (VOID **)&mKeypad);
@@ -1463,6 +1551,7 @@ TouchKeyboardDxeInitialize (
   }
 
   mHeight      = FullHeight - mTop;
+  mFullHeight  = FullHeight;
   mFrameBuffer = (UINT32 *)(UINTN)mGop->Mode->FrameBufferBase;
   mBackBuffer  = AllocatePool ((UINTN)mWidth * mHeight * sizeof (UINT32));
   if (mBackBuffer == NULL) {
@@ -1488,7 +1577,10 @@ TouchKeyboardDxeInitialize (
                                  &mImageLoadRegistration);
   }
 
-  DEBUG ((DEBUG_ERROR, "TouchKbd: %ux%u keyboard at line %u\n", mWidth, mHeight, mTop));
+  DEBUG ((DEBUG_ERROR, "TouchKbd: %ux%u keyboard at line %u, pointer range %lu x %lu\n",
+          mWidth, mHeight, mTop,
+          (mPointer->Mode != NULL) ? mPointer->Mode->AbsoluteMaxX : 0,
+          (mPointer->Mode != NULL) ? mPointer->Mode->AbsoluteMaxY : 0));
   Activate ();
 
   return EFI_SUCCESS;

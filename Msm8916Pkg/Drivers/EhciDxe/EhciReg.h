@@ -163,6 +163,15 @@ EhcIsDebugPortInUse (
   @return The register content.
 
 **/
+/**
+  Diagnostic: log the ChipIdea root port and ULPI PHY state.
+**/
+VOID
+EhcChipIdeaLogPort (
+  IN USB2_HC_DEV  *Ehc,
+  IN CONST CHAR8  *Tag
+  );
+
 UINT32
 EhcReadOpReg (
   IN  USB2_HC_DEV  *Ehc,

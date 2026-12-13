@@ -490,6 +490,7 @@ EhcSetRootHubPortFeature (
       //
       // Set one to PortReset bit must also set zero to PortEnable bit
       //
+      EhcChipIdeaLogPort (Ehc, "before reset");
       State |= PORTSC_RESET;
       State &= ~PORTSC_ENABLED;
       EhcWriteOpReg (Ehc, Offset, State);
@@ -592,8 +593,24 @@ EhcClearRootHubPortFeature (
       //
       // Clear PORT_RESET means clear the reset signal.
       //
+      EhcChipIdeaLogPort (Ehc, "end of reset");
       State &= ~PORTSC_RESET;
       EhcWriteOpReg (Ehc, Offset, State);
+      if (FixedPcdGetBool (PcdUsbEhciChipIdeaQuirk)) {
+        //
+        // Diagnostic: the port state once the reset (and HS chirp) is over.
+        //
+        UINTN  Wait;
+
+        for (Wait = 0; Wait < 100; Wait++) {
+          if ((EhcReadOpReg (Ehc, Offset) & PORTSC_RESET) == 0) {
+            break;
+          }
+          gBS->Stall (100);
+        }
+        gBS->Stall (5000);
+        EhcChipIdeaLogPort (Ehc, "after reset");
+      }
       break;
 
     case EfiUsbPortOwner:

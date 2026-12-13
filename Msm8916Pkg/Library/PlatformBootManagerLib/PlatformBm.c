@@ -13,6 +13,7 @@
 #include <Guid/ConsoleInDevice.h>
 #include <Guid/EventGroup.h>
 #include <Guid/FileInfo.h>
+#include <Guid/GlobalVariable.h>
 #include <Guid/SerialPortLibVendor.h>
 #include <Guid/TtyTerm.h>
 #include <IndustryStandard/Pci22.h>
@@ -23,6 +24,7 @@
 #include <Library/MemoryAllocationLib.h>
 #include <Library/PcdLib.h>
 #include <Library/PlatformKeypadLib.h>
+#include <Library/PrintLib.h>
 #include <Library/UefiBootManagerLib.h>
 #include <Library/UefiLib.h>
 #include <Library/UefiRuntimeServicesTableLib.h>
@@ -412,6 +414,30 @@ typedef struct {
   PLATFORM_REFRESH_ALL_BOOT_OPTIONS  RefreshAllBootOptions;
 } MDE_PLATFORM_BOOT_MANAGER_PROTOCOL;
 
+/**
+  TRUE if the device path goes through a USB device.
+**/
+STATIC
+BOOLEAN
+PlatformIsUsbDevicePath (
+  IN EFI_DEVICE_PATH_PROTOCOL  *DevicePath
+  )
+{
+  EFI_DEVICE_PATH_PROTOCOL  *Node;
+
+  for (Node = DevicePath; (Node != NULL) && !IsDevicePathEnd(Node);
+       Node = NextDevicePathNode(Node)) {
+    if ((DevicePathType(Node) == MESSAGING_DEVICE_PATH) &&
+        ((DevicePathSubType(Node) == MSG_USB_DP) ||
+         (DevicePathSubType(Node) == MSG_USB_CLASS_DP) ||
+         (DevicePathSubType(Node) == MSG_USB_WWID_DP))) {
+      return TRUE;
+    }
+  }
+
+  return FALSE;
+}
+
 STATIC EFI_STATUS
 EFIAPI
 PlatformRefreshAllBootOptions (
@@ -421,17 +447,56 @@ PlatformRefreshAllBootOptions (
   OUT       UINTN                        *UpdatedBootOptionsCount
   )
 {
-  UINTN Index;
+  UINTN                         Index;
+  UINTN                         Kept = 0;
+  EFI_BOOT_MANAGER_LOAD_OPTION  *Keep = NULL;
+  EFI_STATUS                    Status;
 
   DEBUG((DEBUG_ERROR, "PlatformBm: refresh callback (%u auto options)\n",
          (UINTN)BootOptionsCount));
+
+  if (BootOptionsCount > 0) {
+    Keep = AllocateZeroPool(BootOptionsCount * sizeof(*Keep));
+  }
+
   for (Index = 0; Index < BootOptionsCount; Index++) {
+    //
+    // USB drives (sticks, card readers) stay: they are the only removable
+    // boot media besides the SD slot, which has its own fixed option.  BDS
+    // marks them auto-created, so it deletes them again when the drive is
+    // gone.  Everything else (firmware volumes, the eMMC/SD block devices
+    // the fixed options already cover) is dropped.
+    //
+    if ((Keep != NULL) && PlatformIsUsbDevicePath(BootOptions[Index].FilePath)) {
+      Status = EfiBootManagerInitializeLoadOption(
+                 &Keep[Kept],
+                 LoadOptionNumberUnassigned,
+                 BootOptions[Index].OptionType,
+                 BootOptions[Index].Attributes,
+                 BootOptions[Index].Description,
+                 BootOptions[Index].FilePath,
+                 BootOptions[Index].OptionalData,
+                 BootOptions[Index].OptionalDataSize
+                 );
+      DEBUG((DEBUG_ERROR, "PlatformBm:  keep USB '%s': %r\n",
+             BootOptions[Index].Description, Status));
+      if (!EFI_ERROR(Status)) {
+        Kept++;
+      }
+      continue;
+    }
+
     DEBUG((DEBUG_ERROR, "PlatformBm:  drop auto '%s'\n",
            BootOptions[Index].Description));
   }
 
-  *UpdatedBootOptions      = NULL;
-  *UpdatedBootOptionsCount = 0;
+  if ((Kept == 0) && (Keep != NULL)) {
+    FreePool(Keep);
+    Keep = NULL;
+  }
+
+  *UpdatedBootOptions      = Keep;
+  *UpdatedBootOptionsCount = Kept;
   return EFI_SUCCESS;
 }
 
@@ -501,6 +566,82 @@ PlatformDeleteBootOptionByDescription (
 }
 
 /**
+  Move USB drive options behind the eMMC/SD options in BootOrder, so an
+  inserted stick shows up in the menu without taking over the default boot.
+**/
+STATIC
+VOID
+PlatformMoveUsbOptionsLast (
+  VOID
+  )
+{
+  UINT16                        *Order = NULL;
+  UINT16                        *NewOrder;
+  UINTN                         Size;
+  UINTN                         Count;
+  UINTN                         Index;
+  UINTN                         Out = 0;
+  UINTN                         Pass;
+  UINTN                         UsbCount = 0;
+  EFI_BOOT_MANAGER_LOAD_OPTION  Option;
+  BOOLEAN                       *IsUsb;
+  CHAR16                        Name[16];
+  EFI_STATUS                    Status;
+
+  Status = GetEfiGlobalVariable2(L"BootOrder", (VOID **)&Order, &Size);
+  if (EFI_ERROR(Status) || (Order == NULL) || (Size < sizeof(UINT16))) {
+    return;
+  }
+
+  Count    = Size / sizeof(UINT16);
+  NewOrder = AllocatePool(Count * sizeof(UINT16));
+  IsUsb    = AllocateZeroPool(Count * sizeof(BOOLEAN));
+  if ((NewOrder == NULL) || (IsUsb == NULL)) {
+    goto Done;
+  }
+
+  for (Index = 0; Index < Count; Index++) {
+    UnicodeSPrint(Name, sizeof(Name), L"Boot%04x", Order[Index]);
+    if (!EFI_ERROR(EfiBootManagerVariableToLoadOption(Name, &Option))) {
+      IsUsb[Index] = PlatformIsUsbDevicePath(Option.FilePath);
+      EfiBootManagerFreeLoadOption(&Option);
+      if (IsUsb[Index]) {
+        UsbCount++;
+      }
+    }
+  }
+
+  if (UsbCount == 0) {
+    goto Done;
+  }
+
+  for (Pass = 0; Pass < 2; Pass++) {
+    for (Index = 0; Index < Count; Index++) {
+      if (IsUsb[Index] == (Pass == 1)) {
+        NewOrder[Out++] = Order[Index];
+      }
+    }
+  }
+
+  Status = gRT->SetVariable(L"BootOrder", &gEfiGlobalVariableGuid,
+                            EFI_VARIABLE_NON_VOLATILE |
+                            EFI_VARIABLE_BOOTSERVICE_ACCESS |
+                            EFI_VARIABLE_RUNTIME_ACCESS,
+                            Count * sizeof(UINT16), NewOrder);
+  DEBUG((DEBUG_ERROR, "PlatformBm: %u USB option(s) after eMMC/SD: %r\n",
+         (UINTN)UsbCount, Status));
+
+Done:
+  if (NewOrder != NULL) {
+    FreePool(NewOrder);
+  }
+  if (IsUsb != NULL) {
+    FreePool(IsUsb);
+  }
+  FreePool(Order);
+}
+
+/**
   Remove every boot option that BDS auto-enumerated. Those show up in the
   menu as "UEFI Misc Device" / "UEFI Non-Block Boot Device N" and are not
   useful on this device.
@@ -524,7 +665,8 @@ PlatformRemoveAutoBootOptions (
     if ((BootOptions[Index].OptionalDataSize == sizeof(EFI_GUID)) &&
         (BootOptions[Index].OptionalData != NULL) &&
         CompareGuid((EFI_GUID *)BootOptions[Index].OptionalData,
-                    &mBmAutoCreateBootOptionGuid)) {
+                    &mBmAutoCreateBootOptionGuid) &&
+        !PlatformIsUsbDevicePath(BootOptions[Index].FilePath)) {
       DEBUG((DEBUG_ERROR, "PlatformBm: delete auto option %04x '%s'\n",
              (UINTN)BootOptions[Index].OptionNumber,
              BootOptions[Index].Description));
@@ -1217,6 +1359,7 @@ VOID EFIAPI PlatformBootManagerAfterConsole(VOID)
   PlatformLogBootOptions("after refresh");
   PlatformRemoveAutoBootOptions();
   PlatformRegisterMmcBootOptions();
+  PlatformMoveUsbOptionsLast();
 
   //
   // Register UEFI Shell last so the menu order is eMMC, SD Card, Shell.
