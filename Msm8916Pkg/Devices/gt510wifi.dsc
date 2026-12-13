@@ -24,6 +24,9 @@
   gMsm8916PkgTokenSpaceGuid.PcdMipiFrameBufferVisibleHeight|1024
   # On-screen touch keyboard strip (5 rows x 64 px) below the console
   gMsm8916PkgTokenSpaceGuid.PcdTouchKeyboardHeight|320
+  # Boot log text on screen: FALSE = hidden (release), TRUE = debug build.
+  # Hidden keeps the log's timing; ASSERT messages are always shown.
+  gMsm8916PkgTokenSpaceGuid.PcdFrameBufferLogVisible|FALSE
 
   # SD card detect
   gQcomTokenSpaceGuid.PcdSdCardDetectGpio|38

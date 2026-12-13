@@ -54,6 +54,9 @@
   gMsm8916PkgTokenSpaceGuid.PcdMipiFrameBufferVisibleHeight|2160|UINT32|0x0000a405
   # Height of the on-screen touch keyboard strip at the bottom (0: none)
   gMsm8916PkgTokenSpaceGuid.PcdTouchKeyboardHeight|0|UINT32|0x0000a406
+  # FALSE: FrameBufferSerialPortLib draws no log text (ASSERT messages are
+  # still shown); per-line pacing and cursor tracking are unchanged.
+  gMsm8916PkgTokenSpaceGuid.PcdFrameBufferLogVisible|TRUE|BOOLEAN|0x0000a407
 
   # Device Info
   gMsm8916PkgTokenSpaceGuid.PcdDeviceVendor|"Samsung"|VOID*|0x0000a301

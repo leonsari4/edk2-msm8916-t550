@@ -32,3 +32,4 @@
   gMsm8916PkgTokenSpaceGuid.PcdMipiFrameBufferPixelBpp
   gMsm8916PkgTokenSpaceGuid.PcdMipiFrameBufferVisibleWidth
   gMsm8916PkgTokenSpaceGuid.PcdMipiFrameBufferVisibleHeight
+  gMsm8916PkgTokenSpaceGuid.PcdFrameBufferLogVisible

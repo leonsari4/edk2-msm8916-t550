@@ -10,6 +10,10 @@ export WORKSPACE=$PWD/workspace
 # anyways, start the build
 GCC5_AARCH64_PREFIX=aarch64-linux-gnu- build -s -n 0 -a AARCH64 -t GCC5 -p Msm8916Pkg/Devices/gt510wifi.dsc
 
+# show in the CI log whether the on-screen boot log is visible in this build
+find workspace/Build -name AutoGen.h -path '*FrameBufferSerialPortLib*' \
+  -exec grep -H '_PCD_VALUE_PcdFrameBufferLogVisible' {} + || true
+
 # post-build packing
 gzip -c < "workspace/Build/Msm8916Pkg/DEBUG_GCC5/FV/MSM8916PKG_UEFI.fd" > "boot-gt510wifi.img"||exit 1
 cat ImageResources/gt510wifi.dtb >>boot-gt510wifi.img||exit 1

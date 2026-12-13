@@ -19,6 +19,14 @@ FBCON_POSITION m_MaxPosition;
 FBCON_COLOR    m_Color;
 BOOLEAN        m_Initialized = FALSE;
 
+// Hidden log (PcdFrameBufferLogVisible FALSE): everything runs as before
+// (cursor tracking, the per-line delay, interrupt masking) except that no
+// pixel is written.  An ASSERT message switches this module's copy to
+// visible, so a firmware crash still shows its reason before the dead loop.
+BOOLEAN        m_ForceVisible = FALSE;
+#define FbConVisible() \
+  (FixedPcdGetBool (PcdFrameBufferLogVisible) || m_ForceVisible)
+
 UINTN gWidth = FixedPcdGet32(PcdMipiFrameBufferWidth);
 // Reserve half screen for output
 // The bottom PcdTouchKeyboardHeight lines belong to the on-screen keyboard.
@@ -139,12 +147,14 @@ void FbConPutCharWithFactor(char c, int type, unsigned scale_factor)
       type != FBCON_SUBTITLE_MSG && type != FBCON_TITLE_MSG)
     goto done;
 
-  Pixels = (void *)gFrameBufferMemRegion;
-  Pixels += m_Position.y * ((gBpp / 8) * FONT_HEIGHT * gWidth);
-  Pixels += m_Position.x * scale_factor * ((gBpp / 8) * (FONT_WIDTH + 1));
+  if (FbConVisible ()) {
+    Pixels = (void *)gFrameBufferMemRegion;
+    Pixels += m_Position.y * ((gBpp / 8) * FONT_HEIGHT * gWidth);
+    Pixels += m_Position.x * scale_factor * ((gBpp / 8) * (FONT_WIDTH + 1));
 
-  FbConDrawglyph(
-      Pixels, gWidth, (gBpp / 8), font5x12 + (c - 32) * 2, scale_factor);
+    FbConDrawglyph(
+        Pixels, gWidth, (gBpp / 8), font5x12 + (c - 32) * 2, scale_factor);
+  }
 
   m_Position.x++;
 
@@ -159,11 +169,13 @@ newline:
   m_Position.x = 0;
   if (m_Position.y >= m_MaxPosition.y - scale_factor) {
     // Bottom reached: clear the screen and continue on the first row.
-    ZeroMem ((VOID *)gFrameBufferMemRegion, (gBpp / 8) * gWidth * gHeight);
-    FbConFlush();
+    if (FbConVisible ()) {
+      ZeroMem ((VOID *)gFrameBufferMemRegion, (gBpp / 8) * gWidth * gHeight);
+      FbConFlush();
+    }
     m_Position.y = 0;
   }
-  else {
+  else if (FbConVisible ()) {
     Pixels = (void *)gFrameBufferMemRegion;
     Pixels += m_Position.y * ((gBpp / 8) * FONT_HEIGHT * gWidth);
     ZeroMem(Pixels, ((gBpp / 8) * FONT_HEIGHT * gWidth) * scale_factor);
@@ -312,7 +324,23 @@ SerialPortWrite(IN UINT8 *Buffer, IN UINTN NumberOfBytes)
 {
   UINT8 *CONST Final          = &Buffer[NumberOfBytes];
   UINTN        InterruptState = ArmGetInterruptState();
+  STATIC CONST CHAR8 AssertPrefix[] = "ASSERT [";
+  UINTN        Index;
+
   ArmDisableInterrupts();
+
+  // DebugAssert () sends "ASSERT [module] file(line): expression\n" in one
+  // write.  Plain loop on purpose: CompareMem () can ASSERT itself.
+  if (NumberOfBytes >= sizeof (AssertPrefix) - 1) {
+    for (Index = 0; Index < sizeof (AssertPrefix) - 1; Index++) {
+      if (Buffer[Index] != (UINT8)AssertPrefix[Index]) {
+        break;
+      }
+    }
+    if (Index == sizeof (AssertPrefix) - 1) {
+      m_ForceVisible = TRUE;
+    }
+  }
 
   while (Buffer < Final) {
     FbConPutCharWithFactor(*Buffer++, FBCON_COMMON_MSG, SCALE_FACTOR);
