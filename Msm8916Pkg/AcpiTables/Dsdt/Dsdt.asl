@@ -1,4 +1,4 @@
-DefinitionBlock("DSDT.AML", "DSDT", 0x02, "QCOMM ", "MSM8916 ", 5)
+DefinitionBlock("DSDT.AML", "DSDT", 0x02, "QCOMM ", "MSM8916 ", 6)
 {
 	/* CPU */
 	Scope(\_SB_)
@@ -324,9 +324,29 @@ DefinitionBlock("DSDT.AML", "DSDT", 0x02, "QCOMM ", "MSM8916 ", 5)
 		{
 		}
 
+		/*
+		 * GCC branch controls of the SDCC2 clocks (GCC base 0x01800000:
+		 * APPS_CBCR 0x43018, AHB_CBCR 0x4301C); bit 31 is CLK_OFF.  The
+		 * firmware only turns these on when it found a card and set the
+		 * slot up.  Touching the controller with its clocks off hangs the
+		 * bus, so without a card (Windows on the eMMC, SD slot empty) the
+		 * device is not reported.
+		 */
+		OperationRegion (GCC2, SystemMemory, 0x01843018, 0x08)
+		Field (GCC2, DWordAcc, NoLock, Preserve)
+		{
+			APPC, 32,
+			AHBC, 32,
+		}
+
 		Method (_STA, 0, NotSerialized)  // _STA: Status
 		{
-			Return (0x0F)
+			If (((APPC | AHBC) & 0x80000000) == Zero)
+			{
+				Return (0x0F)
+			}
+
+			Return (Zero)
 		}
 	}
 }
