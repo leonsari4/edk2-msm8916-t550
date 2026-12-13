@@ -172,6 +172,14 @@ EhcChipIdeaLogPort (
   IN CONST CHAR8  *Tag
   );
 
+/**
+  ChipIdea: ULPI PHY select and host mode after a reset, controller halted.
+**/
+VOID
+EhcChipIdeaHostMode (
+  IN USB2_HC_DEV  *Ehc
+  );
+
 UINT32
 EhcReadOpReg (
   IN  USB2_HC_DEV  *Ehc,

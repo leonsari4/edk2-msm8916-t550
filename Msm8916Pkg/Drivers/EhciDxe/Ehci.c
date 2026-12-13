@@ -623,6 +623,19 @@ EhcGetRootHubPortStatus (
     }
   }
 
+  //
+  // ChipIdea: UsbBus enumerates a root port only on a change.  A device
+  // that was plugged in before boot can be connected and disabled with no
+  // connect change left after the controller and PHY setup, and then was
+  // only found after a replug.  Report it once as a new connection.
+  //
+  if ((Ehc->CiBootConnectPorts & (1U << PortNumber)) != 0) {
+    Ehc->CiBootConnectPorts &= ~(UINT32)(1U << PortNumber);
+    if (EHC_BIT_IS_SET (State, PORTSC_CONN) && !EHC_BIT_IS_SET (State, PORTSC_ENABLED)) {
+      PortStatus->PortChangeStatus = (UINT16)(PortStatus->PortChangeStatus | USB_PORT_STAT_C_CONNECTION);
+    }
+  }
+
 ON_EXIT:
   gBS->RestoreTPL (OldTpl);
   return Status;
@@ -1875,6 +1888,11 @@ EhcExitBootService (
   // Reset the Host Controller
   //
   EhcResetHC (Ehc, EHC_RESET_TIMEOUT);
+
+  //
+  // ChipIdea: hand the OS a halted controller in host mode, not an idle core.
+  //
+  EhcChipIdeaHostMode (Ehc);
 }
 
 /**

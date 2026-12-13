@@ -156,6 +156,13 @@ struct _USB2_HC_DEV {
   UINT8                       DebugPortNum;    // The port number of usb debug port
 
   BOOLEAN                     Support64BitDma; // Whether 64 bit DMA may be used with this device
+
+  //
+  // ChipIdea: root ports (bit n = port n) whose first status read after the
+  // controller setup still has to report an already connected device as a
+  // connect change (EhcGetRootHubPortStatus).
+  //
+  UINT32                      CiBootConnectPorts;
 };
 
 extern EFI_DRIVER_BINDING_PROTOCOL   gEhciDriverBinding;

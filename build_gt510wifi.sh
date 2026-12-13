@@ -2,6 +2,15 @@
 # based on the instructions from edk2-platforms
 rm -rf boot-gt510wifi.img
 set -e
+
+# DSDT from source with the CI's iasl.  The build takes
+# Msm8916Pkg/AcpiTables/DSDT.AML (AcpiTables.inf [Binaries]), so the
+# committed prebuilt is replaced here; the disassembly goes to the CI log.
+iasl -p Msm8916Pkg/AcpiTables/DSDT_ci Msm8916Pkg/AcpiTables/Dsdt/Dsdt.asl
+cp Msm8916Pkg/AcpiTables/DSDT_ci.aml Msm8916Pkg/AcpiTables/DSDT.AML
+cp Msm8916Pkg/AcpiTables/DSDT.AML /tmp/dsdt_check.aml
+{ iasl -p /tmp/dsdt_check -d /tmp/dsdt_check.aml > /dev/null && cat /tmp/dsdt_check.dsl; } || true
+
 export PACKAGES_PATH=$PWD/edk2:$PWD/edk2-platforms:$PWD
 export WORKSPACE=$PWD/workspace
 . edk2/edksetup.sh

@@ -141,6 +141,9 @@
 #define   PORTSC_PP                BIT12
 #define   PORTSC_PTS_MASK          (0x3U << 30 | BIT25)
 #define   PORTSC_PTS_ULPI          (0x2U << 30)
+/* write-1-to-clear change bits (CSC, PEC, OCC): a read-modify-write must
+   write them as 0, or it throws away a connect change UsbBus still needs */
+#define   PORTSC_W1C               (BIT1 | BIT3 | BIT5)
 #define OP_DEVLC                   0x84
 #define   DEVLC_PTS_MASK           (0x7U << 29)
 #define   DEVLC_PTS_ULPI           (0x2U << 29)
@@ -815,7 +818,7 @@ TryRouting (
   UINTN  Ms;
 
   /* Re-assert port power and give the device a second to attach */
-  MmioOr32(mOp + OP_PORTSC, PORTSC_PP);
+  MmioAndThenOr32(mOp + OP_PORTSC, ~(UINT32)PORTSC_W1C, PORTSC_PP);
   for (Ms = 0; Ms < 1000 && !(MmioRead32(mOp + OP_PORTSC) & BIT0); Ms++) {
     MicroSecondDelay(1000);
   }
@@ -848,7 +851,7 @@ ProbeDevice (
   if (Lpm) {
     MmioAndThenOr32(mOp + OP_DEVLC, ~DEVLC_PTS_MASK, DEVLC_PTS_ULPI);
   } else {
-    MmioAndThenOr32(mOp + OP_PORTSC, ~PORTSC_PTS_MASK, PORTSC_PTS_ULPI);
+    MmioAndThenOr32(mOp + OP_PORTSC, ~(UINT32)(PORTSC_PTS_MASK | PORTSC_W1C), PORTSC_PTS_ULPI);
   }
   UlpiWrite(ULPI_MISC_A_SET, ULPI_MISC_A_VBUSVLDEXTSEL | ULPI_MISC_A_VBUSVLDEXT);
   MmioOr32(USB_GENCONFIG_2, GENCONFIG_2_SESS_VLD_CTRL_EN);
@@ -942,7 +945,7 @@ SelfTest (
   UlpiWrite(ULPI_OTG_CTRL_SET, ULPI_OTG_DP_PULLDOWN | ULPI_OTG_DM_PULLDOWN);
   TryRouting("3 FUNC=41 + pulldowns", Lpm);
 
-  MmioAnd32(mOp + OP_PORTSC, ~PORTSC_PP);
+  MmioAnd32(mOp + OP_PORTSC, ~(UINT32)(PORTSC_PP | PORTSC_W1C));
   MicroSecondDelay(200000);
   UlpiWrite(ULPI_FUNC_CTRL, ULPI_FUNC_SUSPENDM | ULPI_FUNC_XCVR_FS);
   TryRouting("4 port power cycled", Lpm);
@@ -1091,7 +1094,7 @@ ResetAndConfigure (
   if (Lpm) {
     MmioAndThenOr32(mOp + OP_DEVLC, ~DEVLC_PTS_MASK, DEVLC_PTS_ULPI);
   } else {
-    MmioAndThenOr32(mOp + OP_PORTSC, ~PORTSC_PTS_MASK, PORTSC_PTS_ULPI);
+    MmioAndThenOr32(mOp + OP_PORTSC, ~(UINT32)(PORTSC_PTS_MASK | PORTSC_W1C), PORTSC_PTS_ULPI);
   }
 
   /* Host mode first, then tuning + PHY POR (Linux: tdi_reset, then phy_power_on) */
@@ -1124,7 +1127,7 @@ ResetAndConfigure (
   if (EFI_ERROR(Status)) {
     DEBUG((EFI_D_ERROR, "UsbHost: setting D+/D- pulldowns failed: %r\n", Status));
   }
-  MmioOr32(mOp + OP_PORTSC, PORTSC_PP);
+  MmioAndThenOr32(mOp + OP_PORTSC, ~(UINT32)PORTSC_W1C, PORTSC_PP);
 
   DEBUG((EFI_D_ERROR, "UsbHost: PHY_CTRL %08x, ULPI tuning %02x %02x %02x %02x (want 44 6f 24 13)\n",
          MmioRead32(USB_HS_PHY_CTRL), UlpiRead(0x80), UlpiRead(0x81), UlpiRead(0x82), UlpiRead(0x83)));
@@ -1199,10 +1202,10 @@ EhciChipIdeaInit (
   if (mLpm) {
     MmioAndThenOr32(mOp + OP_DEVLC, ~DEVLC_PTS_MASK, DEVLC_PTS_ULPI);
   } else {
-    MmioAndThenOr32(mOp + OP_PORTSC, ~PORTSC_PTS_MASK, PORTSC_PTS_ULPI);
+    MmioAndThenOr32(mOp + OP_PORTSC, ~(UINT32)(PORTSC_PTS_MASK | PORTSC_W1C), PORTSC_PTS_ULPI);
   }
 
-  MmioOr32(mOp + OP_PORTSC, PORTSC_PP);
+  MmioAndThenOr32(mOp + OP_PORTSC, ~(UINT32)PORTSC_W1C, PORTSC_PP);
   ConfigureHostPhy();
   UlpiWrite(ULPI_OTG_CTRL_SET, ULPI_OTG_DP_PULLDOWN | ULPI_OTG_DM_PULLDOWN);
   UlpiWrite(ULPI_FUNC_CTRL_CLR, ULPI_FUNC_TERMSELECT);

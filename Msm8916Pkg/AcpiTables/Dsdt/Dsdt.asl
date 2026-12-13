@@ -1,4 +1,4 @@
-DefinitionBlock("DSDT.AML", "DSDT", 0x02, "QCOMM ", "MSM8916 ", 3)
+DefinitionBlock("DSDT.AML", "DSDT", 0x02, "QCOMM ", "MSM8916 ", 4)
 {
 	/* CPU */
 	Scope(\_SB_)
@@ -19,10 +19,211 @@ DefinitionBlock("DSDT.AML", "DSDT", 0x02, "QCOMM ", "MSM8916 ", 3)
 			Name(_HID, "ACPI0007")
 			Name(_UID, 2)
 		}
-		Device(CPU3) 
+		Device(CPU3)
 		{
 			Name(_HID, "ACPI0007")
 			Name(_UID, 3)
+		}
+
+		/*
+		 * USB 2.0 host: ChipIdea core + ULPI PHY (msm8916.dtsi usb@78d9000,
+		 * GIC SPI 134).  Windows' inbox EHCI driver binds by PNP0D20.
+		 * _HRV 1 = integrated TT, port speed in PORTSC bits 26/27 (ChipIdea).
+		 * _DSM function 1 runs after every controller reset (Microsoft "USB
+		 * Device-Specific Method", dual-role post-reset processing) and
+		 * repeats the firmware's EhcChipIdeaPostReset: the reset puts the
+		 * ChipIdea back into idle mode.  VBUS comes from the MAX77849 boost,
+		 * which the firmware turns on at boot when an OTG adapter is plugged in.
+		 */
+		Device (USB0)
+		{
+			Name (_HID, EISAID ("PNP0D20"))
+			Name (_CID, EISAID ("PNP0D20"))
+			Name (_UID, Zero)
+			Name (_CCA, Zero)	// DMA is not cache coherent
+			Name (_HRV, One)	// IntegratedTTSpeedInPortSc
+			Name (_S0W, Zero)	// stays in D0 (as Microsoft's i.MX6 ChipIdea table)
+
+			Name (_CRS, ResourceTemplate ()
+			{
+				// EHCI capability registers (vendor block + 0x100)
+				Memory32Fixed (ReadWrite, 0x078D9100, 0x00000100)
+				Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive, , , )
+				{
+					166,
+				}
+			})
+
+			OperationRegion (USBR, SystemMemory, 0x078D9000, 0x400)
+			Field (USBR, DWordAcc, NoLock, Preserve)
+			{
+				Offset (0x90),
+				SBUS, 32,	// SBUSCFG
+				Offset (0x98),
+				AHBM, 32,	// AHB_MODE
+				Offset (0x9C),
+				GCFG, 32,	// GENCONFIG
+				Offset (0xA0),
+				GCF2, 32,	// GENCONFIG_2
+				Offset (0x140),
+				UCMD, 32,	// USBCMD
+				Offset (0x170),
+				ULPV, 32,	// ULPI viewport
+				Offset (0x184),
+				PSC1, 32,	// PORTSC1
+				Offset (0x1A8),
+				UMOD, 32,	// USBMODE
+				Offset (0x240),
+				PHYC, 32,	// HS_PHY_CTRL
+			}
+
+			/* ULPI register write through the viewport: Arg0 = reg, Arg1 = value */
+			Method (ULPW, 2, Serialized)
+			{
+				ULPV = 0x80000000	// ULPIWU: wake the ULPI interface
+				Local0 = 10000
+				While (((ULPV & 0x80000000) != Zero) && (Local0 > Zero))
+				{
+					Stall (1)
+					Local0--
+				}
+
+				ULPV = (0x60000000 | (Arg0 << 16) | Arg1)	// ULPIRUN | ULPIRW
+				Local0 = 10000
+				While (((ULPV & 0x40000000) != Zero) && (Local0 > Zero))
+				{
+					Stall (1)
+					Local0--
+				}
+			}
+
+			/* ULPI register read: returns the value, or Ones on timeout */
+			Method (ULPR, 1, Serialized)
+			{
+				ULPV = 0x80000000
+				Local0 = 10000
+				While (((ULPV & 0x80000000) != Zero) && (Local0 > Zero))
+				{
+					Stall (1)
+					Local0--
+				}
+
+				ULPV = (0x40000000 | (Arg0 << 16))	// ULPIRUN, read
+				Local0 = 10000
+				While (Local0 > Zero)
+				{
+					Local1 = ULPV
+					If ((Local1 & 0x40000000) == Zero)
+					{
+						Return ((Local1 >> 8) & 0xFF)
+					}
+
+					Stall (1)
+					Local0--
+				}
+
+				Return (Ones)
+			}
+
+			/* Samsung's PHY tuning (stock DT qcom,hsusb-otg-phy-init-seq) */
+			Method (PTUN, 0, Serialized)
+			{
+				ULPW (0x80, 0x44)
+				ULPW (0x81, 0x6F)
+				ULPW (0x82, 0x24)
+				ULPW (0x83, 0x13)
+			}
+
+			/*
+			 * PHY power-on reset (HS_PHY_CTRL bit 0 for 12 us): the PHY takes
+			 * the tuning only at POR.  Then wait up to 20 ms for ULPI.
+			 */
+			Method (PPOR, 0, Serialized)
+			{
+				PHYC |= One
+				Stall (12)
+				PHYC &= ~One
+
+				Local0 = 20
+				While (Local0 > Zero)
+				{
+					Sleep (1)
+					If (ULPR (Zero) != Ones)
+					{
+						Break
+					}
+
+					Local0--
+				}
+			}
+
+			/* Host-mode setup after a controller reset (EhcChipIdeaPostReset) */
+			Method (HPST, 0, Serialized)
+			{
+				Sleep (10)	// the ULPI PHY needs a moment after the reset
+
+				// PTS = ULPI; leave the write-1-to-clear bits (CSC/PEC/OCC) alone
+				PSC1 = ((PSC1 & 0x3FFFFFD5) | 0x80000000)
+				// host mode, streaming disabled (SDIS), as ehci-msm writes 0x13
+				UMOD = ((UMOD & 0xFFFFFFFC) | 0x13)
+
+				PTUN ()
+				PPOR ()
+				If ((ULPR (0x80) != 0x44) || (ULPR (0x81) != 0x6F) ||
+				    (ULPR (0x82) != 0x24) || (ULPR (0x83) != 0x13))
+				{
+					PTUN ()
+				}
+
+				// VBUS/session valid from software (lk2nd target_usb_init)
+				ULPW (0x97, 0x03)			// MISC_A_SET: VBUSVLDEXTSEL | VBUSVLDEXT
+				GCF2 = ((GCF2 & 0xFFF7FFFF) | 0x80)	// clear ULPI_TX_PKT_EN_CLR_FIX, set SESS_VLD_CTRL_EN
+				UCMD |= 0x02000000			// USBCMD SESS_VLD_CTRL
+
+				// host-side terminations, PHY kept awake
+				ULPW (0x0B, 0x06)	// OTG_CTRL_SET: D+/D- pull-downs
+				ULPW (0x06, 0x04)	// FUNC_CTRL_CLR: TermSelect
+				ULPW (0x05, 0x40)	// FUNC_CTRL_SET: SuspendM
+
+				// bus setup from the vendor init sequence
+				SBUS = Zero
+				AHBM = 0x08
+				GCFG &= 0xFFFFFFEF	// TXFIFO_IDLE_FORCE_DIS cleared (rx buffer collision workaround)
+			}
+
+			/*
+			 * Older post-reset hook of the Windows EHCI driver, used by
+			 * Microsoft's own i.MX6 ChipIdea tables; same work as _DSM 1.
+			 * Running both after a reset is harmless.
+			 */
+			Method (_UBF, 0, Serialized)
+			{
+				HPST ()
+			}
+
+			Method (_DSM, 4, Serialized)
+			{
+				If ((Arg0 == ToUUID ("ce2ee385-00e6-48cb-9f05-2edb927c4899")))
+				{
+					If ((Arg2 == Zero))
+					{
+						Return (Buffer (One) { 0x43 })	// functions 0, 1 and 6
+					}
+
+					If ((Arg2 == One))
+					{
+						HPST ()		// post-reset processing: host mode
+						Return (Zero)
+					}
+
+					If ((Arg2 == 0x06))
+					{
+						Return (One)	// register access: 32-bit only, as Linux and the firmware use it
+					}
+				}
+
+				Return (Buffer (One) { 0x00 })
+			}
 		}
 	}
 
@@ -30,7 +231,7 @@ DefinitionBlock("DSDT.AML", "DSDT", 0x02, "QCOMM ", "MSM8916 ", 3)
 	Device (SDC1)
 	{
 		Name (_HID, "QCOM2466")
-		Name (_CID, "ACPI\QCOM2466")
+		Name (_CID, "ACPIQCOM2466")	// same bytes as the old prebuilt AML (its source had a backslash after ACPI, dropped as an unknown escape)
 		Name (_UID, Zero)  // _UID: Unique ID
 		Name (_CCA, Zero)  // _CCA: Cache Coherency Attribute
 
@@ -76,7 +277,7 @@ DefinitionBlock("DSDT.AML", "DSDT", 0x02, "QCOMM ", "MSM8916 ", 3)
 	Device (SDC2)
 	{
 		Name (_HID, "QCOM2466")
-		Name (_CID, "ACPI\QCOM2466")
+		Name (_CID, "ACPIQCOM2466")	// same bytes as the old prebuilt AML (its source had a backslash after ACPI, dropped as an unknown escape)
 		Name (_UID, 1)  // _UID: Unique ID
 		Name (_CCA, Zero)  // _CCA: Cache Coherency Attribute
 

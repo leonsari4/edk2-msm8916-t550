@@ -21,6 +21,13 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 #define CI_PORTSC_PHCD       BIT23
 #define CI_PORTSC_SUSPEND    BIT7
 #define CI_USBSTS_INT_MASK   0x3FU
+//
+// PORTSC write-1-to-clear change bits (CSC, PEC, OCC).  A read-modify-write
+// of PORTSC must leave them 0, or it acknowledges the change: a device that
+// was plugged in before boot then never reached UsbBus, which enumerates a
+// root port only on a connect change (until v0.53 it had to be replugged).
+//
+#define CI_PORTSC_W1C        (BIT1 | BIT3 | BIT5)
 
 STATIC
 BOOLEAN
@@ -198,7 +205,7 @@ EhcChipIdeaPostReset (
    * so the PHY really uses it.  Until v0.51 the tuning was written but never
    * latched, so the PHY ran on its power-up defaults (44 63 0B 13).
    */
-  MmioAndThenOr32 (Op + 0x44, (UINT32)~CI_PORTSC_PTS_MASK, CI_PORTSC_PTS_ULPI);
+  MmioAndThenOr32 (Op + 0x44, (UINT32)~(CI_PORTSC_PTS_MASK | CI_PORTSC_W1C), CI_PORTSC_PTS_ULPI);
   MmioAndThenOr32 (Op + ModeOffset, (UINT32)~USBMODE_CM_MASK, USBMODE_CM_HOST | BIT4);
 
   for (Index = 0; Index < 4; Index++) {
@@ -267,8 +274,8 @@ EhcChipIdeaPostReset (
   MmioAndThenOr32 (Op + 0x00, (UINT32)~(0xFF0000U | BIT11 | BIT9 | BIT8), BIT16);
 
   /* Power the root port and bring the PHY out of suspend/low power. */
-  MmioAnd32 (Op + 0x44, (UINT32)~(CI_PORTSC_PHCD | CI_PORTSC_SUSPEND));
-  MmioOr32 (Op + 0x44, BIT12);
+  MmioAnd32 (Op + 0x44, (UINT32)~(CI_PORTSC_PHCD | CI_PORTSC_SUSPEND | CI_PORTSC_W1C));
+  MmioAndThenOr32 (Op + 0x44, (UINT32)~CI_PORTSC_W1C, BIT12);
 
   /*
    * TTCTRL.TTHA: QHs with this hub address go to the integrated TT.  Root
@@ -278,6 +285,13 @@ EhcChipIdeaPostReset (
 
   /* Clear stale status bits before the schedules are enabled. */
   MmioWrite32 (Op + 0x04, CI_USBSTS_INT_MASK);
+
+  /*
+   * A device that is already plugged in (before power-on, or across this
+   * reset) may have no connect change left for UsbBus to see: report it
+   * once on each port's first status read.
+   */
+  Ehc->CiBootConnectPorts = (UINT32)((1U << (Ehc->HcStructParams & HCSP_NPORTS)) - 1);
 
   DEBUG ((
     DEBUG_ERROR,
@@ -290,6 +304,36 @@ EhcChipIdeaPostReset (
     MmioRead32 (Vendor + 0xA0),
     (UINT32)EhcChipIdeaUlpiRead (Op, 0x96) & 0xFF
     ));
+}
+
+/**
+  ChipIdea: after a controller reset, select the ULPI PHY and host mode
+  (streaming disabled) again without starting the controller.  Used at
+  ExitBootServices: the reset there leaves the core in idle mode, and an OS
+  EHCI driver expects a halted host controller (Windows' driver then resets
+  it itself and calls the DSDT _DSM, which sets host mode after that reset).
+
+  @param  Ehc          The EHCI device.
+**/
+VOID
+EhcChipIdeaHostMode (
+  IN USB2_HC_DEV  *Ehc
+  )
+{
+  UINTN  Vendor;
+  UINTN  Op;
+  UINTN  ModeOffset;
+
+  if (!FixedPcdGetBool (PcdUsbEhciChipIdeaQuirk)) {
+    return;
+  }
+
+  Vendor     = (UINTN)FixedPcdGet32 (PcdUsbEhciVendorBase);
+  Op         = Vendor + 0x100 + Ehc->CapLen;
+  ModeOffset = ((MmioRead32 (Vendor + 0x100 + 0x08) & BIT17) != 0) ? 0xC8 : 0x68;
+
+  MmioAndThenOr32 (Op + 0x44, (UINT32)~(CI_PORTSC_PTS_MASK | CI_PORTSC_W1C), CI_PORTSC_PTS_ULPI);
+  MmioAndThenOr32 (Op + ModeOffset, (UINT32)~USBMODE_CM_MASK, USBMODE_CM_HOST | BIT4);
 }
 
 /**
