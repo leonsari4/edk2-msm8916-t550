@@ -1,0 +1,51 @@
+name: mmc-utils for SM-T550 (32-bit ARM, static)
+
+# Builds the kernel.org mmc-utils "mmc" tool as one static 32-bit ARM binary that runs in TWRP on
+# the tablet. Used to read the eMMC user-area write protection (CMD30/CMD31), read-only:
+#   mmc writeprotect user get /dev/block/mmcblk0
+# Never run "writeprotect user set perm", "gp create", "enh_area set" or "rpmb write-key" with it:
+# those change the eMMC permanently.
+# Runs when this file changes on fix-gt510wifi, or by hand.
+on:
+  workflow_dispatch:
+  push:
+    branches: [ fix-gt510wifi ]
+    paths: [ '.github/workflows/mmc-utils.yml' ]
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install ARM cross compiler and qemu
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-linux-gnueabihf qemu-user-static
+
+      - name: Get mmc-utils from kernel.org
+        run: |
+          git clone https://git.kernel.org/pub/scm/utils/mmc/mmc-utils.git
+          cd mmc-utils
+          git log -1 --format='commit  %H%ndate    %cI%nsubject %s'
+          echo "describe: $(git describe --tags --always)"
+          grep -n "writeprotect user get" mmc.c
+
+      - name: Build static ARM binary
+        run: |
+          cd mmc-utils
+          make CC=arm-linux-gnueabihf-gcc CHECKFLAGS= CFLAGS="-O2 -Wno-error" LDFLAGS=-static mmc
+          file mmc
+          sha256sum mmc
+
+      - name: Check the binary runs and has the read-only command
+        run: |
+          cd mmc-utils
+          (qemu-arm-static ./mmc help || true) > help.txt 2>&1
+          grep -n -A2 "writeprotect user get" help.txt
+          file mmc | grep -q "ARM, EABI5"
+          file mmc | grep -q "statically linked"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mmc-utils-armhf-static
+          path: mmc-utils/mmc
+          if-no-files-found: error
