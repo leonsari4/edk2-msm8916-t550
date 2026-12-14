@@ -32,7 +32,8 @@ jobs:
       - name: Build static ARM binary
         run: |
           cd mmc-utils
-          make CC=arm-linux-gnueabihf-gcc CHECKFLAGS= CFLAGS="-O2 -Wno-error" LDFLAGS=-static mmc
+          # C=0: mmc-utils runs the "sparse" checker by default (C ?= 1); it is not installed here.
+          make C=0 CC=arm-linux-gnueabihf-gcc CHECKFLAGS= CFLAGS="-O2 -Wno-error" LDFLAGS=-static mmc
           file mmc
           sha256sum mmc
 
