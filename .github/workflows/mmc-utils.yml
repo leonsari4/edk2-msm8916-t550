@@ -18,7 +18,10 @@ jobs:
     steps:
       - name: Install ARM cross compiler and qemu
         run: |
-          sudo apt-get update
+          # Only Ubuntu's own archive is needed; a failing third-party apt source (seen:
+          # packages.microsoft.com 403) must not stop the build. The install below still fails
+          # if the packages cannot be fetched.
+          sudo apt-get update || true
           sudo apt-get install -y gcc-arm-linux-gnueabihf qemu-user-static
 
       - name: Get mmc-utils from kernel.org
