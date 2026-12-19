@@ -356,7 +356,7 @@ static UCHAR MxtRidBase(PTOUCH T, MXT_OBJ *O)
     return 0;
 }
 
-static VOID PowerOn(PTOUCH T)
+static VOID TouchPowerOn(PTOUCH T)
 {
     UCHAR st = 0, en = 0;
 
@@ -392,7 +392,7 @@ static NTSTATUS MxtInit(PTOUCH T)
     T->T44Burst = FALSE;
     T->T100Min = T->T100Max = T->T9Min = T->T9Max = T->T15Min = T->T15Max = 0;
 
-    PowerOn(T);
+    TouchPowerOn(T);
     T550I2cInit(&T->Bus, &T->Tlmm, GPIO_SDA, GPIO_SCL, T->Bus.HalfUs ? T->Bus.HalfUs : 2);
 
     s = MxtReadRetry(T, 0, T->Info, 7);

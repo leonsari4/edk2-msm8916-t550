@@ -44,11 +44,13 @@ jobs:
       - name: Build drivers (ARM64)
         run: |
           $msb = "$env:VSDIR\MSBuild\Current\Bin\amd64\MSBuild.exe"
+          $failed = @()
           foreach ($d in 't550plat','t550touch','t550keys','t550batt','t550accel') {
             Write-Host "==================== $d ===================="
             & $msb "$d\$d.vcxproj" /nologo /v:minimal /p:Configuration=Release /p:Platform=ARM64 "/p:KMDF_VERSION_MINOR=$env:KMDFMINOR"
-            if ($LASTEXITCODE -ne 0) { throw "$d failed to build" }
+            if ($LASTEXITCODE -ne 0) { $failed += $d }
           }
+          if ($failed.Count -gt 0) { throw "failed to build: $($failed -join ', ')" }
           Get-ChildItem out -Recurse -Include *.sys | ForEach-Object { Write-Host "$($_.FullName) $($_.Length) bytes" }
 
       - name: Package and sign
