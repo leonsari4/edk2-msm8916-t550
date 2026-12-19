@@ -1,4 +1,4 @@
-DefinitionBlock("DSDT.AML", "DSDT", 0x02, "QCOMM ", "MSM8916 ", 6)
+DefinitionBlock("DSDT.AML", "DSDT", 0x02, "QCOMM ", "MSM8916 ", 7)
 {
 	/* CPU */
 	Scope(\_SB_)
@@ -35,6 +35,109 @@ DefinitionBlock("DSDT.AML", "DSDT", 0x02, "QCOMM ", "MSM8916 ", 6)
 		 * ChipIdea back into idle mode.  VBUS comes from the MAX77849 boost,
 		 * which the firmware turns on at boot when an OTG adapter is plugged in.
 		 */
+		/*
+		 * SM-T550 Windows drivers (T550-Drivers-Setup.exe).  The devices
+		 * have no resources: the drivers program the SoC directly.
+		 *
+		 * Safety switch: Volume Up (TLMM GPIO 107, active low; pull-up
+		 * set by the firmware keypad) held while Windows starts, i.e.
+		 * from the Windows logo on, hides all five devices, so none of
+		 * the T550 drivers loads.  The first _STA call samples the key
+		 * five times 100 us apart and remembers the result for this boot.
+		 */
+		OperationRegion (VUPR, SystemMemory, 0x0106B004, 0x04)
+		Field (VUPR, DWordAcc, NoLock, Preserve)
+		{
+			VUIN, 1,
+		}
+
+		Name (T5KS, 0xFF)	// 0xFF not sampled yet, 0 drivers allowed, 1 Volume Up held
+
+		Method (T5ST, 0, Serialized)
+		{
+			If (T5KS == 0xFF)
+			{
+				Local0 = Zero
+				Local1 = Zero
+				While (Local1 < 5)
+				{
+					If (VUIN == Zero)
+					{
+						Local0++
+					}
+
+					Stall (100)
+					Local1++
+				}
+
+				If (Local0 == 5)
+				{
+					T5KS = One
+				}
+				Else
+				{
+					T5KS = Zero
+				}
+			}
+
+			If (T5KS == One)
+			{
+				Return (Zero)
+			}
+
+			Return (0x0F)
+		}
+
+		Device (CPUF)	// t550plat: CPU speed, temperature, sensor rail
+		{
+			Name (_HID, "T5500001")
+			Name (_UID, Zero)
+			Method (_STA, 0, NotSerialized)
+			{
+				Return (T5ST ())
+			}
+		}
+
+		Device (TSCR)	// t550touch: touchscreen + Back/Recent keys
+		{
+			Name (_HID, "T5500002")
+			Name (_UID, Zero)
+			Method (_STA, 0, NotSerialized)
+			{
+				Return (T5ST ())
+			}
+		}
+
+		Device (BTNS)	// t550keys: buttons, cover, backlight
+		{
+			Name (_HID, "T5500003")
+			Name (_UID, Zero)
+			Method (_STA, 0, NotSerialized)
+			{
+				Return (T5ST ())
+			}
+		}
+
+		Device (BATT)	// t550batt: battery, charger, USB-OTG power
+		{
+			Name (_HID, "T5500004")
+			Name (_UID, Zero)
+			Method (_STA, 0, NotSerialized)
+			{
+				Return (T5ST ())
+			}
+		}
+
+		Device (ACCL)	// t550accel: rotation sensor
+		{
+			Name (_HID, "T5500005")
+			Name (_UID, Zero)
+			Method (_STA, 0, NotSerialized)
+			{
+				Return (T5ST ())
+			}
+		}
+
 		Device (USB0)
 		{
 			Name (_HID, EISAID ("PNP0D20"))

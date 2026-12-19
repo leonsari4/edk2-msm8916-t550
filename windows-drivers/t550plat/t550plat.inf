@@ -1,0 +1,66 @@
+; t550plat.inf - SM-T550 CPU speed and temperature
+; Part of T550-Drivers-Setup.exe (Windows 10 ARM64 on the Samsung SM-T550).
+; Hold Volume Up while Windows starts (from the Windows logo on) to keep
+; every T550 driver from loading.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+CatalogFile = t550plat.cat
+DriverVer   = 12/19/2026,1.0.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+t550plat.sys = 1,,
+
+[Manufacturer]
+%ProviderName% = T550,NTarm64
+
+[T550.NTarm64]
+%DeviceDesc% = Dev_Install, ACPI\T5500001
+
+[Dev_Install.NT]
+CopyFiles = Dev_CopyFiles
+
+[Dev_CopyFiles]
+t550plat.sys
+
+[Dev_Install.NT.HW]
+AddReg = Dev_HW_AddReg
+
+[Dev_HW_AddReg]
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+
+[Dev_Install.NT.Services]
+AddService = t550plat, 0x00000002, Dev_Service
+
+[Dev_Service]
+DisplayName   = %DeviceDesc%
+ServiceType   = 1               ; SERVICE_KERNEL_DRIVER
+StartType     = 3               ; SERVICE_DEMAND_START
+ErrorControl  = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\t550plat.sys
+AddReg        = Dev_Parameters
+
+[Dev_Parameters]
+; 0x00010003 = DWORD, keep the value if it already exists (settings survive updates)
+HKR,Parameters,Disable,0x00010003,0
+
+[Dev_Install.NT.Wdf]
+KmdfService = t550plat, Dev_WdfSect
+
+[Dev_WdfSect]
+KmdfLibraryVersion = 1.15
+
+[Strings]
+ProviderName = "T550 Windows Project"
+DiskName     = "T550 Drivers"
+DeviceDesc   = "SM-T550 CPU speed and temperature"

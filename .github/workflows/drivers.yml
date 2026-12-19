@@ -1,0 +1,127 @@
+name: Build T550 Windows drivers
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ fix-gt510wifi ]
+    paths:
+      - 'windows-drivers/**'
+      - '.github/workflows/drivers.yml'
+
+jobs:
+  drivers:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: windows-drivers
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Find Visual Studio, WDK and KMDF version
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.Component.MSBuild -property installationPath
+          "VSDIR=$vs" >> $env:GITHUB_ENV
+          $kits = "${env:ProgramFiles(x86)}\Windows Kits\10"
+          $kv = (Get-ChildItem "$kits\bin" -Directory | Where-Object { $_.Name -like '10.0.*' -and (Test-Path "$($_.FullName)\x86\Inf2Cat.exe") } | Sort-Object Name | Select-Object -Last 1).Name
+          if (-not $kv) { throw "no WDK bin folder with Inf2Cat" }
+          "KITBIN=$kits\bin\$kv" >> $env:GITHUB_ENV
+          Write-Host "Visual Studio: $vs"
+          Write-Host "WDK tools: $kits\bin\$kv"
+          Write-Host "KMDF libraries for ARM64:"
+          $kdir = "$kits\Lib\wdf\kmdf\arm64"
+          Get-ChildItem $kdir -Directory | ForEach-Object { Write-Host "  $($_.Name)" }
+          # Windows 10 2004 (19041) has KMDF 1.31: use the oldest available >= 1.15, never newer than 1.31
+          $pick = Get-ChildItem $kdir -Directory | ForEach-Object { [version]$_.Name } | Where-Object { $_ -ge [version]'1.15' -and $_ -le [version]'1.31' } | Sort-Object | Select-Object -First 1
+          if (-not $pick) { throw "no usable KMDF version (1.15..1.31) for ARM64" }
+          Write-Host "Using KMDF $pick"
+          "KMDFMINOR=$($pick.Minor)" >> $env:GITHUB_ENV
+          $ver = "1.0.${{ github.run_number }}.0"
+          "DRVVER=$ver" >> $env:GITHUB_ENV
+          "DRVDATE=$((Get-Date).ToString('MM/dd/yyyy'))" >> $env:GITHUB_ENV
+
+      - name: Build drivers (ARM64)
+        run: |
+          $msb = "$env:VSDIR\MSBuild\Current\Bin\amd64\MSBuild.exe"
+          foreach ($d in 't550plat','t550touch','t550keys','t550batt','t550accel') {
+            Write-Host "==================== $d ===================="
+            & $msb "$d\$d.vcxproj" /nologo /v:minimal /p:Configuration=Release /p:Platform=ARM64 "/p:KMDF_VERSION_MINOR=$env:KMDFMINOR"
+            if ($LASTEXITCODE -ne 0) { throw "$d failed to build" }
+          }
+          Get-ChildItem out -Recurse -Include *.sys | ForEach-Object { Write-Host "$($_.FullName) $($_.Length) bytes" }
+
+      - name: Package and sign
+        run: |
+          New-Item -ItemType Directory -Force pkg | Out-Null
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=T550 Windows Drivers (test)" -CertStoreLocation Cert:\CurrentUser\My -HashAlgorithm SHA256 -KeyLength 2048 -NotAfter (Get-Date).AddYears(20)
+          Export-Certificate -Cert $cert -FilePath pkg\T550-test-certificate.cer | Out-Null
+          "CERTTHUMB=$($cert.Thumbprint)" >> $env:GITHUB_ENV
+          $signtool = "$env:KITBIN\x64\signtool.exe"
+          $inf2cat = "$env:KITBIN\x86\Inf2Cat.exe"
+          $infverif = "$env:KITBIN\x64\infverif.exe"
+          foreach ($d in 't550plat','t550touch','t550keys','t550batt','t550accel') {
+            $p = "pkg\$d"
+            New-Item -ItemType Directory -Force $p | Out-Null
+            Copy-Item "out\$d\$d.sys" $p
+            $inf = Get-Content "$d\$d.inf" -Raw
+            $inf = $inf -replace 'DriverVer\s*=\s*[^\r\n]*', "DriverVer   = $env:DRVDATE,$env:DRVVER"
+            $inf = $inf -replace 'KmdfLibraryVersion\s*=\s*[^\r\n]*', "KmdfLibraryVersion = 1.$env:KMDFMINOR"
+            Set-Content "$p\$d.inf" $inf -NoNewline -Encoding ascii
+            & $signtool sign /q /fd sha256 /sha1 $cert.Thumbprint /s My "$p\$d.sys"
+            if ($LASTEXITCODE -ne 0) { throw "signing $d.sys failed" }
+            if (Test-Path $infverif) {
+              & $infverif /v /w "$p\$d.inf"
+              Write-Host "infverif exit code $LASTEXITCODE (informational)"
+            }
+            $ok = $false
+            foreach ($os in '10_VB_ARM64','10_19H1_ARM64','10_RS5_ARM64','10_RS4_ARM64','10_RS3_ARM64') {
+              & $inf2cat "/driver:$p" "/os:$os" /uselocaltime
+              if ($LASTEXITCODE -eq 0) { Write-Host "Inf2Cat ok with /os:$os"; $ok = $true; break }
+            }
+            if (-not $ok) { throw "Inf2Cat failed for $d" }
+            & $signtool sign /q /fd sha256 /sha1 $cert.Thumbprint /s My "$p\$d.cat"
+            if ($LASTEXITCODE -ne 0) { throw "signing $d.cat failed" }
+          }
+          Copy-Item tools\README-T550-Drivers.txt pkg\
+
+      - name: Build t550info.exe and the installer (ARM64)
+        run: |
+          $signtool = "$env:KITBIN\x64\signtool.exe"
+          cmd /c "tools\build-tools.cmd info"
+          if ($LASTEXITCODE -ne 0) { throw "t550info build failed" }
+          & $signtool sign /q /fd sha256 /sha1 $env:CERTTHUMB /s My out\t550info.exe
+          Copy-Item out\t550info.exe pkg\
+          # embed every package file: files.rc (RCDATA) + files.h (id -> path)
+          $root = (Resolve-Path pkg).Path
+          $id = 101
+          $rc = @(); $tbl = @()
+          foreach ($f in (Get-ChildItem pkg -Recurse -File | Sort-Object FullName)) {
+            $rel = $f.FullName.Substring($root.Length + 1)
+            $rc += ('{0} RCDATA "{1}"' -f $id, ($f.FullName -replace '\\', '\\'))
+            $tbl += ('    {{{0}, L"{1}"}},' -f $id, ($rel -replace '\\', '\\'))
+            $id++
+          }
+          Set-Content tools\files.rc ($rc -join "`r`n") -Encoding ascii
+          $h = @("#define T550_VERSION L`"$env:DRVVER`"", 'static const FILEENT g_Files[] = {') + $tbl + @('};')
+          Set-Content tools\files.h ($h -join "`r`n") -Encoding ascii
+          Get-Content tools\files.h
+          cmd /c "tools\build-tools.cmd setup"
+          if ($LASTEXITCODE -ne 0) { throw "installer build failed" }
+          & $signtool sign /q /fd sha256 /sha1 $env:CERTTHUMB /s My out\T550-Drivers-Setup.exe
+          Get-ChildItem out\*.exe | ForEach-Object { Write-Host "$($_.Name) $($_.Length) bytes" }
+          Get-FileHash out\T550-Drivers-Setup.exe -Algorithm SHA256 | Format-List
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: T550-Drivers-Setup
+          path: |
+            windows-drivers/out/T550-Drivers-Setup.exe
+            windows-drivers/pkg/README-T550-Drivers.txt
+
+      - name: Upload driver packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: T550-driver-packages
+          path: windows-drivers/pkg

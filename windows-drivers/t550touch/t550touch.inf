@@ -1,0 +1,67 @@
+; t550touch.inf - SM-T550 touchscreen
+; Part of T550-Drivers-Setup.exe (Windows 10 ARM64 on the Samsung SM-T550).
+; Hold Volume Up while Windows starts (from the Windows logo on) to keep
+; every T550 driver from loading.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = HIDClass
+ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider    = %ProviderName%
+CatalogFile = t550touch.cat
+DriverVer   = 12/19/2026,1.0.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+t550touch.sys = 1,,
+
+[Manufacturer]
+%ProviderName% = T550,NTarm64
+
+[T550.NTarm64]
+%DeviceDesc% = Dev_Install, ACPI\T5500002
+
+[Dev_Install.NT]
+CopyFiles = Dev_CopyFiles
+
+[Dev_CopyFiles]
+t550touch.sys
+
+[Dev_Install.NT.HW]
+AddReg = Dev_HW_AddReg
+
+[Dev_HW_AddReg]
+HKR,,"LowerFilters",0x00010000,"vhf"
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+
+[Dev_Install.NT.Services]
+AddService = t550touch, 0x00000002, Dev_Service
+
+[Dev_Service]
+DisplayName   = %DeviceDesc%
+ServiceType   = 1               ; SERVICE_KERNEL_DRIVER
+StartType     = 3               ; SERVICE_DEMAND_START
+ErrorControl  = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\t550touch.sys
+AddReg        = Dev_Parameters
+
+[Dev_Parameters]
+; 0x00010003 = DWORD, keep the value if it already exists (settings survive updates)
+HKR,Parameters,Disable,0x00010003,0
+
+[Dev_Install.NT.Wdf]
+KmdfService = t550touch, Dev_WdfSect
+
+[Dev_WdfSect]
+KmdfLibraryVersion = 1.15
+
+[Strings]
+ProviderName = "T550 Windows Project"
+DiskName     = "T550 Drivers"
+DeviceDesc   = "SM-T550 touchscreen"
