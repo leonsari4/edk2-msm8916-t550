@@ -56,7 +56,9 @@ jobs:
       - name: Package and sign
         run: |
           New-Item -ItemType Directory -Force pkg | Out-Null
-          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=T550 Windows Drivers (test)" -CertStoreLocation Cert:\CurrentUser\My -HashAlgorithm SHA256 -KeyLength 2048 -NotAfter (Get-Date).AddYears(20)
+          # valid from 2015: the tablet has no network time and its clock can be years behind (seen: 2019),
+          # and Windows refuses driver packages whose certificate is not yet valid
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=T550 Windows Drivers (test)" -CertStoreLocation Cert:\CurrentUser\My -HashAlgorithm SHA256 -KeyLength 2048 -NotBefore ([datetime]'2015-01-01') -NotAfter (Get-Date).AddYears(20)
           Export-Certificate -Cert $cert -FilePath pkg\T550-test-certificate.cer | Out-Null
           "CERTTHUMB=$($cert.Thumbprint)" >> $env:GITHUB_ENV
           $signtool = "$env:KITBIN\x64\signtool.exe"

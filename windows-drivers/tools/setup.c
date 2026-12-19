@@ -176,26 +176,59 @@ static BOOL AddCert(const wchar_t *StoreName, const BYTE *Der, DWORD Len)
     return ok;
 }
 
-static BOOL TrustCert(void)
+/*
+ * Reads the test certificate, checks that it is valid at the current clock and trusts it.
+ * Windows refuses driver packages whose certificate is "not yet valid" or expired, and a tablet
+ * without network time can be years off (seen: 2019 on a 2026 build).
+ * Returns 0 ok, 1 could not trust it, 2 clock outside the certificate's validity (ClockMsg set).
+ */
+static int TrustCert(wchar_t *ClockMsg, size_t ClockMsgLen)
 {
-    wchar_t path[MAX_PATH];
-    HANDLE  f;
-    BYTE    der[8192];
-    DWORD   len = 0;
-    BOOL    ok;
+    wchar_t        path[MAX_PATH];
+    HANDLE         f;
+    BYTE           der[8192];
+    DWORD          len = 0;
+    BOOL           ok;
+    PCCERT_CONTEXT c;
 
     swprintf(path, MAX_PATH, L"%s\\T550-test-certificate.cer", g_Dir);
     f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     if (f == INVALID_HANDLE_VALUE) {
         Log(L"certificate file missing");
-        return FALSE;
+        return 1;
     }
     ok = ReadFile(f, der, sizeof(der), &len, NULL);
     CloseHandle(f);
     if (!ok || len == 0) {
-        return FALSE;
+        return 1;
     }
-    return AddCert(L"Root", der, len) & AddCert(L"TrustedPublisher", der, len);
+    c = CertCreateCertificateContext(X509_ASN_ENCODING, der, len);
+    if (c != NULL) {
+        FILETIME   now;
+        SYSTEMTIME st, nb, na;
+        LONG       r;
+
+        GetSystemTimeAsFileTime(&now);
+        r = CertVerifyTimeValidity(&now, c->pCertInfo);
+        GetLocalTime(&st);
+        FileTimeToSystemTime(&c->pCertInfo->NotBefore, &nb);
+        FileTimeToSystemTime(&c->pCertInfo->NotAfter, &na);
+        Log(L"clock %04u-%02u-%02u %02u:%02u, certificate valid %04u-%02u-%02u .. %04u-%02u-%02u: %s", st.wYear,
+            st.wMonth, st.wDay, st.wHour, st.wMinute, nb.wYear, nb.wMonth, nb.wDay, na.wYear, na.wMonth, na.wDay,
+            r == 0 ? L"ok" : L"OUTSIDE");
+        CertFreeCertificateContext(c);
+        if (r != 0) {
+            swprintf(ClockMsg, ClockMsgLen,
+                     L"The clock of this tablet says %04u-%02u-%02u, but the drivers' certificate is only valid "
+                     L"from %04u-%02u-%02u to %04u-%02u-%02u. Windows does not install drivers whose "
+                     L"certificate is not valid on the current date.\n\n"
+                     L"Set the correct date and time (Settings > Time & Language > Date & time), then run this "
+                     L"installer again. Nothing was installed.",
+                     st.wYear, st.wMonth, st.wDay, nb.wYear, nb.wMonth, nb.wDay, na.wYear, na.wMonth, na.wDay);
+            return 2;
+        }
+    }
+    return (AddCert(L"Root", der, len) & AddCert(L"TrustedPublisher", der, len)) ? 0 : 1;
 }
 
 static void RemoveCert(const wchar_t *StoreName)
@@ -293,9 +326,9 @@ static void Reboot(void)
 /* ------------------------------------------------------------------ */
 static int Install(void)
 {
-    wchar_t msg[2048], inf[MAX_PATH], args[MAX_PATH + 64];
+    wchar_t msg[3072], inf[MAX_PATH], args[MAX_PATH + 64], results[1024], line[160], clockMsg[512];
     size_t  i;
-    int     failed = 0;
+    int     failed = 0, trust;
     BOOL    testsignOn, wasActive;
     DWORD   code;
 
@@ -323,7 +356,17 @@ static int Install(void)
                     MB_ICONERROR);
         return 3;
     }
-    if (!TrustCert()) {
+    trust = TrustCert(clockMsg, ARRAYSIZE(clockMsg));
+    if (trust == 2) {
+        Log(L"stopped: clock outside the certificate's validity");
+        CloseHandle(g_Log);
+        g_Log = INVALID_HANDLE_VALUE;
+        if (!g_Quiet) {
+            MessageBoxW(NULL, clockMsg, g_Title, MB_ICONERROR);
+        }
+        return 5;
+    }
+    if (trust != 0) {
         failed++;
     }
     wasActive = TestSigningActive();
@@ -332,14 +375,22 @@ static int Install(void)
     Log(L"test signing: %s now, set for the next start: %s", wasActive ? L"active" : L"not active",
         testsignOn ? L"yes" : L"FAILED");
 
+    results[0] = 0;
     for (i = 0; i < NDRIVERS; i++) {
         swprintf(inf, MAX_PATH, L"%s\\%s\\%s.inf", g_Dir, g_Drivers[i], g_Drivers[i]);
         swprintf(args, ARRAYSIZE(args), L"/add-driver \"%s\" /install", inf);
         code = Run(L"pnputil.exe", args);
         /* 0 ok, 3010 ok + restart, 259 = added to the store but no device yet (old firmware) */
-        if (code != 0 && code != 3010 && code != 259) {
+        if (code == 0 || code == 3010) {
+            swprintf(line, ARRAYSIZE(line), L"  %s: installed\n", g_Drivers[i]);
+        } else if (code == 259) {
+            swprintf(line, ARRAYSIZE(line), L"  %s: added, but no matching device (firmware v0.57?)\n",
+                     g_Drivers[i]);
+        } else {
+            swprintf(line, ARRAYSIZE(line), L"  %s: FAILED (pnputil error 0x%08lx)\n", g_Drivers[i], code);
             failed++;
         }
+        wcscat_s(results, ARRAYSIZE(results), line);
     }
     Shortcut(TRUE);
     Log(L"done, %d problem(s)", failed);
@@ -347,9 +398,9 @@ static int Install(void)
     g_Log = INVALID_HANDLE_VALUE;
 
     swprintf(msg, ARRAYSIZE(msg),
-             L"%s\n\n%s\n\nStatus and settings: Start menu > \"T550 Drivers\".\n"
+             L"%s\n\n%s\n%s\n\nStatus and settings: Start menu > \"T550 Drivers\".\n"
              L"Log: %s\n\nRestart now?",
-             failed ? L"Installed, but with problems (see the log)." : L"The drivers are installed.",
+             failed ? L"Installed, but with problems (see the log)." : L"The drivers are installed.", results,
              testsignOn ? (wasActive ? L"Test signing is on." : L"Test signing is switched on; it starts working after the restart.")
                         : L"Test signing could NOT be switched on, so Windows will not load the drivers. "
                           L"Is Secure Boot on?",
