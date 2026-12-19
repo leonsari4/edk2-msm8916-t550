@@ -243,8 +243,9 @@ static BOOLEAN FgPoll(PBATT B, BOOLEAN Full)
         }
         B->DesignMah = design;
         full = design;
-        if (NT_SUCCESS(FgRead16(B, FG_FULLCAP, &v)) && v / 2 >= design * 3 / 10 && v / 2 <= design * 13 / 10) {
-            full = v / 2;
+        if (NT_SUCCESS(FgRead16(B, FG_FULLCAP, &v)) && (ULONG)v / 2 >= design * 3 / 10 &&
+            (ULONG)v / 2 <= design * 13 / 10) {
+            full = (ULONG)v / 2;
         }
         B->FullMah = full;
         if (NT_SUCCESS(FgRead16(B, FG_CYCLES, &v))) {
