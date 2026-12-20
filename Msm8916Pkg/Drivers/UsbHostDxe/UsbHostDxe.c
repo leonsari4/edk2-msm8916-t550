@@ -172,10 +172,11 @@
  * Samsung's PHY tuning for this board: qcom,hsusb-otg-phy-init-seq in the
  * stock T550XXU1CRG1 device trees (REV03/06/07 identical), <value reg> pairs.
  * The PHY powers up with 44 63 0B 13 in these registers.
+ * Samsung has 6F in 0x81; on the tablet high speed only works with the power-up value 63.
  */
 STATIC CONST UINT8 mPhyInitSeq[][2] = {
   { 0x80, 0x44 },
-  { 0x81, 0x6F },
+  { 0x81, 0x63 },
   { 0x82, 0x24 },
   { 0x83, 0x13 },
 };
@@ -1129,7 +1130,7 @@ ResetAndConfigure (
   }
   MmioAndThenOr32(mOp + OP_PORTSC, ~(UINT32)PORTSC_W1C, PORTSC_PP);
 
-  DEBUG((EFI_D_ERROR, "UsbHost: PHY_CTRL %08x, ULPI tuning %02x %02x %02x %02x (want 44 6f 24 13)\n",
+  DEBUG((EFI_D_ERROR, "UsbHost: PHY_CTRL %08x, ULPI tuning %02x %02x %02x %02x (want 44 63 24 13)\n",
          MmioRead32(USB_HS_PHY_CTRL), UlpiRead(0x80), UlpiRead(0x81), UlpiRead(0x82), UlpiRead(0x83)));
 
   return EFI_SUCCESS;

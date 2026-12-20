@@ -1,4 +1,4 @@
-DefinitionBlock("DSDT.AML", "DSDT", 0x02, "QCOMM ", "MSM8916 ", 7)
+DefinitionBlock("DSDT.AML", "DSDT", 0x02, "QCOMM ", "MSM8916 ", 8)
 {
 	/* CPU */
 	Scope(\_SB_)
@@ -41,7 +41,7 @@ DefinitionBlock("DSDT.AML", "DSDT", 0x02, "QCOMM ", "MSM8916 ", 7)
 		 *
 		 * Safety switch: Volume Up (TLMM GPIO 107, active low; pull-up
 		 * set by the firmware keypad) held while Windows starts, i.e.
-		 * from the Windows logo on, hides all five devices, so none of
+		 * from the Windows logo on, hides all these devices, so none of
 		 * the T550 drivers loads.  The first _STA call samples the key
 		 * five times 100 us apart and remembers the result for this boot.
 		 */
@@ -138,6 +138,173 @@ DefinitionBlock("DSDT.AML", "DSDT", 0x02, "QCOMM ", "MSM8916 ", 7)
 			}
 		}
 
+		/*
+		 * Built-in screen + Adreno 306 (t550disp).  Windows only auto-rotates
+		 * a screen that a display driver reports as built in, and its basic
+		 * display driver does not bind to ACPI devices.  The _CRS is required:
+		 * dxgkrnl hands the boot screen only to a graphics device with
+		 * resources.  Display controller (MDSS) and GPU registers, msm8916.dtsi;
+		 * no interrupts yet, because the driver does not serve them.
+		 */
+		Device (GPU0)
+		{
+			Name (_HID, "T5500006")
+			Name (_UID, Zero)
+			Name (_STR, Unicode ("SM-T550 built-in screen and GPU (Adreno 306)"))
+			Name (_CLS, Package (0x03) { 0x03, 0x00, 0x00 })
+			Name (_CRS, ResourceTemplate ()
+			{
+				Memory32Fixed (ReadWrite, 0x01A00000, 0x00100000)
+				Memory32Fixed (ReadWrite, 0x01C00000, 0x00020000)
+			})
+			Method (_STA, 0, NotSerialized)
+			{
+				Return (T5ST ())
+			}
+
+			Method (_DOS, 1, NotSerialized)
+			{
+			}
+
+			Method (_DOD, 0, NotSerialized)
+			{
+				Return (Package (0x01) { 0x80000400 })
+			}
+
+			Device (LCD0)
+			{
+				Name (_ADR, 0x80000400)	// built-in panel
+				Method (_DCS, 0, NotSerialized)
+				{
+					Return (0x1F)
+				}
+
+				Method (_DGS, 0, NotSerialized)
+				{
+					Return (One)
+				}
+
+				Method (_DSS, 1, NotSerialized)
+				{
+				}
+			}
+		}
+
+		/*
+		 * Hardware without a Windows driver so far: visible in the Device
+		 * Manager, no resources.  From Samsung's stock device tree and the
+		 * mainline gt510 device tree.
+		 */
+		Device (WLAN)	// WCNSS/Pronto
+		{
+			Name (_HID, "T5500007")
+			Name (_UID, Zero)
+			Name (_STR, Unicode ("SM-T550 Wi-Fi (WCN3660B)"))
+			Method (_STA, 0, NotSerialized)
+			{
+				Return (T5ST ())
+			}
+		}
+
+		Device (BLTH)	// WCNSS/Pronto
+		{
+			Name (_HID, "T5500008")
+			Name (_UID, Zero)
+			Name (_STR, Unicode ("SM-T550 Bluetooth (WCN3660B)"))
+			Method (_STA, 0, NotSerialized)
+			{
+				Return (T5ST ())
+			}
+		}
+
+		Device (SND0)	// LPASS
+		{
+			Name (_HID, "T5500009")
+			Name (_UID, Zero)
+			Name (_STR, Unicode ("SM-T550 sound and speakers (MAX98357A)"))
+			Method (_STA, 0, NotSerialized)
+			{
+				Return (T5ST ())
+			}
+		}
+
+		Device (HPJK)	// PM8916 codec + jack detection
+		{
+			Name (_HID, "T550000A")
+			Name (_UID, Zero)
+			Name (_STR, Unicode ("SM-T550 headphone jack (PM8916 codec)"))
+			Method (_STA, 0, NotSerialized)
+			{
+				Return (T5ST ())
+			}
+		}
+
+		Device (CAMR)	// CCI, CSI
+		{
+			Name (_HID, "T550000B")
+			Name (_UID, Zero)
+			Name (_STR, Unicode ("SM-T550 rear camera"))
+			Method (_STA, 0, NotSerialized)
+			{
+				Return (T5ST ())
+			}
+		}
+
+		Device (CAMF)	// CCI, CSI
+		{
+			Name (_HID, "T550000C")
+			Name (_UID, Zero)
+			Name (_STR, Unicode ("SM-T550 front camera"))
+			Method (_STA, 0, NotSerialized)
+			{
+				Return (T5ST ())
+			}
+		}
+
+		Device (ALS0)	// I2C
+		{
+			Name (_HID, "T550000D")
+			Name (_UID, Zero)
+			Name (_STR, Unicode ("SM-T550 light sensor (CM3323)"))
+			Method (_STA, 0, NotSerialized)
+			{
+				Return (T5ST ())
+			}
+		}
+
+		Device (VIBR)	// PWM
+		{
+			Name (_HID, "T550000E")
+			Name (_UID, Zero)
+			Name (_STR, Unicode ("SM-T550 vibration motor"))
+			Method (_STA, 0, NotSerialized)
+			{
+				Return (T5ST ())
+			}
+		}
+
+		Device (VDEC)	// qcom,vidc@1d00000
+		{
+			Name (_HID, "T550000F")
+			Name (_UID, Zero)
+			Name (_STR, Unicode ("SM-T550 video decoder (Venus)"))
+			Method (_STA, 0, NotSerialized)
+			{
+				Return (T5ST ())
+			}
+		}
+
+		Device (MIC0)	// PM8916 codec, LPASS
+		{
+			Name (_HID, "T5500010")
+			Name (_UID, Zero)
+			Name (_STR, Unicode ("SM-T550 microphone"))
+			Method (_STA, 0, NotSerialized)
+			{
+				Return (T5ST ())
+			}
+		}
+
 		Device (USB0)
 		{
 			Name (_HID, EISAID ("PNP0D20"))
@@ -228,11 +395,11 @@ DefinitionBlock("DSDT.AML", "DSDT", 0x02, "QCOMM ", "MSM8916 ", 7)
 				Return (Ones)
 			}
 
-			/* Samsung's PHY tuning (stock DT qcom,hsusb-otg-phy-init-seq) */
+			/* PHY tuning: 44 63 24 13.  Samsung's 6F in 0x81 fails at high speed under Windows, 63 works */
 			Method (PTUN, 0, Serialized)
 			{
 				ULPW (0x80, 0x44)
-				ULPW (0x81, 0x6F)
+				ULPW (0x81, 0x63)
 				ULPW (0x82, 0x24)
 				ULPW (0x83, 0x13)
 			}
@@ -272,7 +439,7 @@ DefinitionBlock("DSDT.AML", "DSDT", 0x02, "QCOMM ", "MSM8916 ", 7)
 
 				PTUN ()
 				PPOR ()
-				If ((ULPR (0x80) != 0x44) || (ULPR (0x81) != 0x6F) ||
+				If ((ULPR (0x80) != 0x44) || (ULPR (0x81) != 0x63) ||
 				    (ULPR (0x82) != 0x24) || (ULPR (0x83) != 0x13))
 				{
 					PTUN ()
