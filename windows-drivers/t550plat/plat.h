@@ -50,9 +50,14 @@ typedef struct _RPM {
     BOOLEAN    Ready;
     BOOLEAN    Broken;          /* a request failed: no more RPM use */
     T550_MMIO  Smem;            /* 0x86300000, 1 MiB; IPC doorbell is PLAT.Apcs + 8 */
-    ULONG      InfoOff;         /* port info (2 x 11 words) */
-    ULONG      TxOff;           /* TX FIFO */
-    ULONG      RxOff;           /* RX FIFO */
+    T550_MMIO  MsgRam;          /* 0x00060000, 32 KiB: RPM message RAM (SMEM aux region) */
+    PT550_MMIO InfoRgn;         /* &Smem or &MsgRam: where the port info is */
+    PT550_MMIO FifoRgn;         /* &Smem or &MsgRam: where the FIFOs are */
+    ULONG      InfoExt;         /* aux base of the info / FIFO items (0 = SMEM) */
+    ULONG      FifoExt;
+    ULONG      InfoOff;         /* port info (2 x 11 words), offset in InfoRgn */
+    ULONG      TxOff;           /* TX FIFO, offset in FifoRgn */
+    ULONG      RxOff;           /* RX FIFO, offset in FifoRgn */
     ULONG      FifoSize;        /* per direction */
     ULONG      Cid;
     ULONG      MsgId;
@@ -145,6 +150,9 @@ typedef struct _PLAT {
     BOOLEAN          TurboOk;       /* MX vote for TURBO confirmed */
     BOOLEAN          PllOk;         /* PLL supplies OK (L7 on, CX vote) */
     BOOLEAN          SensorRailOk;  /* L17 (accelerometer supply) voted on */
+    BOOLEAN          PonShutdown;   /* PS_HOLD set to "shut down" for a power-off */
+    T550_SPMI_PERIPH Pon;           /* PM8916 PON 0x00800 (PS_HOLD reset type) */
+    T550_MMIO        Usb;           /* 0x078D9000: USB controller, status reads only */
     ULONG            BootCfg;       /* mux CFG at start */
     ULONG            BootApcUv;
     ULONG            BootCxUv;

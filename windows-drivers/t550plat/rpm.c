@@ -2,11 +2,14 @@
  * rpm.c - requests to the RPM (resource power manager) over SMD.
  *
  * Port of Linux qcom_smd.c (word-sized channel info) + qcom_smd_rpm.c, with
- * the channel lookup of lk2nd smd.c/smem.c.  The RPM shares a FIFO pair in
- * SMEM (0x86300000, reserved by the T550 UEFI).  We poll for the
- * acknowledgement instead of using the IPC interrupt.
+ * the channel lookup of lk2nd smd.c/smem.c.  The channel table is in SMEM
+ * (0x86300000, reserved by the T550 UEFI); on MSM8916 the rpm_requests port
+ * info and FIFOs are SMEM items whose "aux base" is 0x60000: they live in
+ * the RPM message RAM, not in SMEM (Linux msm8916.dtsi rpm_msg_ram =
+ * qcom_smem region 1; lk2nd smem_get_alloc_entry: base_ext + offset).
+ * We poll for the acknowledgement instead of using the IPC interrupt.
  *
- * Only aligned 32-bit accesses are made to SMEM (it is mapped uncached).
+ * Only aligned 32-bit accesses are made (both areas are mapped uncached).
  */
 #include "plat.h"
 
@@ -17,6 +20,9 @@
 #define SMEM_GLOBAL_HEAP_VER    11
 #define SMEM_ALLOC_INFO         0xD0        /* + item * 16: allocated, offset, size, base_ext */
 #define SMEM_ITEM_COUNT         512
+#define SMEM_AUX_MASK           0xFFFFFFFCu /* base_ext bits 1:0 are reserved */
+#define RPM_MSG_RAM_PHYS        0x00060000ULL
+#define RPM_MSG_RAM_SIZE        0x00008000
 
 #define SMEM_CHANNEL_ALLOC_TBL  13
 #define SMEM_SMD_BASE_ID        14
@@ -57,12 +63,12 @@
 
 static ULONG InfoRd(PRPM R, ULONG Ch, ULONG F)
 {
-    return T550Rd(&R->Smem, R->InfoOff + Ch + F);
+    return T550Rd(R->InfoRgn, R->InfoOff + Ch + F);
 }
 
 static VOID InfoWr(PRPM R, ULONG Ch, ULONG F, ULONG V)
 {
-    T550Wr(&R->Smem, R->InfoOff + Ch + F, V);
+    T550Wr(R->InfoRgn, R->InfoOff + Ch + F, V);
 }
 
 static VOID RpmNotify(PPLAT P)
@@ -82,25 +88,43 @@ static VOID RpmFail(PPLAT P, const CHAR *Why)
     T550Log(&P->Log, "RPM: %s", Why);
 }
 
-/* Look up an SMEM item of the global heap.  Returns FALSE if absent. */
-static BOOLEAN SmemItem(PRPM R, ULONG Item, ULONG *Off, ULONG *Size)
+/*
+ * Look up an SMEM item of the global heap (Linux qcom_smem_get_global).
+ * The item is either in SMEM itself (aux base 0) or in the RPM message RAM
+ * (aux base 0x60000).  Returns FALSE if absent or out of bounds; *Ext gets
+ * the aux base in every case where the item is allocated.
+ */
+static BOOLEAN SmemItem(PRPM R, ULONG Item, PT550_MMIO *Rgn, ULONG *Off, ULONG *Size, ULONG *Ext)
 {
-    ULONG a = SMEM_ALLOC_INFO + Item * 16;
-    ULONG allocated, offset, size, ext;
+    ULONG      a = SMEM_ALLOC_INFO + Item * 16;
+    ULONG      allocated, offset, size, ext, limit;
+    PT550_MMIO rgn;
 
+    *Ext = 0;
     if (Item >= SMEM_ITEM_COUNT) {
         return FALSE;
     }
     allocated = T550Rd(&R->Smem, a + 0);
     offset    = T550Rd(&R->Smem, a + 4);
     size      = T550Rd(&R->Smem, a + 8);
-    ext       = T550Rd(&R->Smem, a + 12) & ~3u;
-    if (allocated == 0 || ext != 0) {
+    ext       = T550Rd(&R->Smem, a + 12) & SMEM_AUX_MASK;
+    if (allocated == 0) {
         return FALSE;
     }
-    if (offset >= SMEM_SIZE || size > SMEM_SIZE - offset || (offset & 3) != 0) {
+    *Ext = ext;
+    if (ext == 0) {
+        rgn = &R->Smem;
+        limit = SMEM_SIZE;
+    } else if (ext == (ULONG)RPM_MSG_RAM_PHYS && R->MsgRam.Va != NULL) {
+        rgn = &R->MsgRam;
+        limit = RPM_MSG_RAM_SIZE;
+    } else {
         return FALSE;
     }
+    if (offset >= limit || size > limit - offset || (offset & 3) != 0) {
+        return FALSE;
+    }
+    *Rgn = rgn;
     *Off = offset;
     *Size = size;
     return TRUE;
@@ -174,11 +198,12 @@ static BOOLEAN NameIsRpmRequests(PRPM R, ULONG Off)
 NTSTATUS RpmOpen(PPLAT P)
 {
     PRPM     R = &P->Rpm;
-    NTSTATUS s;
-    ULONG    tblOff, tblSize, n, i;
-    ULONG    infoSize, fifoOff, fifoSize;
-    BOOLEAN  found = FALSE;
-    ULONG    head, tail;
+    NTSTATUS   s;
+    ULONG      tblOff, tblSize, n, i, ext;
+    ULONG      infoSize, fifoOff, fifoSize;
+    PT550_MMIO rgn = NULL;
+    BOOLEAN    found = FALSE;
+    ULONG      head, tail;
 
     RtlZeroMemory(R, sizeof(*R));
     R->MsgId = 1;
@@ -188,6 +213,11 @@ NTSTATUS RpmOpen(PPLAT P)
         RpmFail(P, "cannot map SMEM");
         return s;
     }
+    s = T550MmioMap(&R->MsgRam, RPM_MSG_RAM_PHYS, RPM_MSG_RAM_SIZE);
+    if (!NT_SUCCESS(s)) {
+        RtlZeroMemory(&R->MsgRam, sizeof(R->MsgRam));   /* SMEM-only items still work */
+        T550Log(&P->Log, "RPM: cannot map the RPM message RAM (0x%08x)", s);
+    }
 
     R->SblVersion = T550Rd(&R->Smem, SMEM_VERSION_INFO + 4 * SMEM_SBL_VERSION_INDEX);
     if ((R->SblVersion >> 16) != SMEM_GLOBAL_HEAP_VER) {
@@ -196,8 +226,9 @@ NTSTATUS RpmOpen(PPLAT P)
         return STATUS_NOT_SUPPORTED;
     }
 
-    if (!SmemItem(R, SMEM_CHANNEL_ALLOC_TBL, &tblOff, &tblSize)) {
+    if (!SmemItem(R, SMEM_CHANNEL_ALLOC_TBL, &rgn, &tblOff, &tblSize, &ext) || rgn != &R->Smem) {
         RpmFail(P, "no SMD channel table");
+        T550Log(&P->Log, "RPM: channel table item 13: aux base 0x%08x", ext);
         return STATUS_NOT_FOUND;
     }
     n = tblSize / SMD_ALLOC_ENTRY_SIZE;
@@ -228,23 +259,33 @@ NTSTATUS RpmOpen(PPLAT P)
         return STATUS_NOT_FOUND;
     }
 
-    if (!SmemItem(R, SMEM_SMD_BASE_ID + R->Cid, &R->InfoOff, &infoSize) || infoSize != INFO_SIZE) {
+    infoSize = 0;
+    if (!SmemItem(R, SMEM_SMD_BASE_ID + R->Cid, &rgn, &R->InfoOff, &infoSize, &R->InfoExt) ||
+        infoSize != INFO_SIZE) {
         RpmFail(P, "bad channel info item");
+        T550Log(&P->Log, "RPM: info item %u: aux base 0x%08x, size %u", SMEM_SMD_BASE_ID + R->Cid,
+                R->InfoExt, infoSize);
         return STATUS_NOT_SUPPORTED;
     }
-    if (!SmemItem(R, SMEM_SMD_FIFO_BASE_ID + R->Cid, &fifoOff, &fifoSize)) {
+    R->InfoRgn = rgn;
+    if (!SmemItem(R, SMEM_SMD_FIFO_BASE_ID + R->Cid, &rgn, &fifoOff, &fifoSize, &R->FifoExt)) {
+        R->InfoRgn = NULL;
         RpmFail(P, "no channel FIFO item");
+        T550Log(&P->Log, "RPM: FIFO item %u: aux base 0x%08x", SMEM_SMD_FIFO_BASE_ID + R->Cid, R->FifoExt);
         return STATUS_NOT_FOUND;
     }
     R->FifoSize = fifoSize / 2;
     if (R->FifoSize < 256 || (R->FifoSize & (R->FifoSize - 1)) != 0) {
+        R->InfoRgn = NULL;
         RpmFail(P, "FIFO size not a power of two");
         return STATUS_NOT_SUPPORTED;
     }
+    R->FifoRgn = rgn;
     R->TxOff = fifoOff;
     R->RxOff = fifoOff + R->FifoSize;
-    T550Log(&P->Log, "RPM: channel cid %u, FIFO %u bytes, remote state %u, local state %u",
-            R->Cid, R->FifoSize, InfoRd(R, CH_RX, F_STATE), InfoRd(R, CH_TX, F_STATE));
+    T550Log(&P->Log, "RPM: channel cid %u, info at %s+0x%x, FIFO 2x%u bytes at %s+0x%x, remote state %u, "
+            "local state %u", R->Cid, R->InfoExt ? "msgram" : "smem", R->InfoOff, R->FifoSize,
+            R->FifoExt ? "msgram" : "smem", fifoOff, InfoRd(R, CH_RX, F_STATE), InfoRd(R, CH_TX, F_STATE));
 
     /* Linux: reset at channel creation, then OPENING -> OPENED handshake */
     SmdReset(P);
@@ -300,11 +341,14 @@ VOID RpmClose(PPLAT P)
 {
     PRPM R = &P->Rpm;
 
-    if (R->Smem.Va != NULL && R->InfoOff != 0) {
+    if (R->InfoRgn != NULL && R->InfoRgn->Va != NULL) {
         SmdSetState(P, SMD_CLOSED);
         SmdReset(P);
     }
     R->Ready = FALSE;
+    R->InfoRgn = NULL;
+    R->FifoRgn = NULL;
+    T550MmioUnmap(&R->MsgRam);
     T550MmioUnmap(&R->Smem);
 }
 
@@ -326,7 +370,7 @@ static BOOLEAN FifoWriteWords(PRPM R, const ULONG *W, ULONG Words)
         return FALSE;
     }
     for (i = 0; i < Words; i++) {
-        T550Wr(&R->Smem, R->TxOff + head, W[i]);
+        T550Wr(R->FifoRgn, R->TxOff + head, W[i]);
         head = (head + 4) & (R->FifoSize - 1);
     }
     KeMemoryBarrier();
@@ -336,7 +380,7 @@ static BOOLEAN FifoWriteWords(PRPM R, const ULONG *W, ULONG Words)
 
 static UCHAR FifoRxByte(PRPM R, ULONG Off)
 {
-    ULONG w = T550Rd(&R->Smem, R->RxOff + (Off & ~3u));
+    ULONG w = T550Rd(R->FifoRgn, R->RxOff + (Off & ~3u));
 
     return (UCHAR)(w >> ((Off & 3) * 8));
 }

@@ -309,9 +309,10 @@ static VOID AccelTick(PVOID Context)
 
     KeAcquireGuardedMutex(&A->Lock);
     if (!A->ChipOk) {
-        if (now >= A->RetryAtUs && A->Tries < 200) {
+        if (now >= A->RetryAtUs) {
             if (!NT_SUCCESS(ChipInit(A))) {
-                A->RetryAtUs = now + 3000000;
+                /* every 3 s for 10 minutes, then every 30 s (its supply comes from t550plat) */
+                A->RetryAtUs = now + (A->Tries < 200 ? 3000000 : 30000000);
             } else {
                 A->SensorState = STATE_READY;
                 A->SendNext = TRUE;

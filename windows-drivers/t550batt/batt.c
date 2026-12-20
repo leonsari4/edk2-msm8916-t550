@@ -10,8 +10,14 @@
  *   - battery percent, voltage, current, temperature for Windows
  *     (same registers and scaling as Samsung's max77849_fuelgauge.c)
  *   - "plugged in" / charging state from the charger
+ *   - charging on when a charger is plugged in: Android clears CHG_CNFG_00
+ *     CHG whenever no cable is attached (max77849_set_charger_state) and
+ *     nothing else sets it again under Windows
+ *   - charger setup as max77849_charger_initialize (fast-charge timer off,
+ *     4.30 V float voltage from the stock DT, 6 A battery-to-system limit)
+ *     and Samsung's recharge / swelling rules (stock DT battery node)
  *   - charging speed as on Android: input / charge current by charger type
- *     (max77849_charger.c, soft-start of the input current)
+ *     (stock DT input_current_limit / fast_charging_current, soft-start)
  *   - stops charging below -5 C and above 60 C (stock limits)
  *   - USB-OTG power hot-plug: 5 V on when an OTG adapter is plugged in,
  *     off when it is removed (port of the UEFI UsbHostDxe monitor)
@@ -45,17 +51,27 @@
 /* charger */
 #define CHG_DTLS_00     0xB3        /* CHGIN_DTLS [6:5], 3 = valid input */
 #define CHG_DTLS_01     0xB4        /* CHG_DTLS [3:0], BAT_DTLS [6:4] */
+#define CHG_DTLS_02     0xB5        /* BYP_DTLS [3:0]; bit 0 = over current (OTG) */
 #define CHG_CNFG_00     0xB7
 #define   CNFG00_MASK       0x2F    /* CHG, OTG, BUCK, BOOST, DIS_MUIC_CTRL */
 #define   CNFG00_OTG_ON     0x2A
 #define   CNFG00_CHG_BUCK   0x05
 #define   CNFG00_CHG        0x01
+#define CHG_CNFG_01     0xB8
+#define   CNFG01_SAMSUNG    0x30    /* fast-charge timer off, restart threshold off */
 #define CHG_CNFG_02     0xB9        /* bit7 OTG 1.2 A, [5:0] charge current, 40 mA */
+#define CHG_CNFG_04     0xBB        /* CHG_CV_PRM [4:0] */
+#define   CV_MASK           0x1F
+#define   CV_4300           0x1A    /* max77849_get_float_voltage_data(4300), DT chg_float_voltage */
+#define   CV_4100           0x12    /* (4100), DT swelling_drop_float_voltage */
 #define CHG_CNFG_06     0xBD
-#define   CNFG06_UNLOCK     0x0C
+#define   CNFG06_UNLOCK     0x0C    /* CHGPROT [3:2] = 3 */
 #define CHG_CNFG_09     0xC0        /* [6:0] input current limit, 25 mA */
 #define CHG_CNFG_11     0xC2
 #define   CNFG11_OTG_5V     0x50
+#define   CNFG11_OTG_OFF    0x00    /* Samsung writes 0x00 (3 V) when OTG goes off */
+#define CHG_CNFG_12     0xC3
+#define   CNFG12_B2SOVRC    0x07    /* [2:0] battery-to-system over current 6 A */
 
 /* MUIC */
 #define MUIC_STATUS1    0x04        /* ADC [4:0]: 0x00 = OTG adapter (ID grounded) */
@@ -68,6 +84,17 @@
 #define CHGTYP_CDP      2
 #define CHGTYP_DCP      3
 #define CHGTYP_1A       5
+
+#define CHG_DTLS_TOPOFF 3
+#define CHG_DTLS_DONE   4
+
+/* stock DT battery node */
+#define RECHARGE_MV         4230    /* recharge_condition_vcell */
+#define RECHARGE_SWELL_MV   3950    /* swelling_*_rechg_voltage */
+#define SWELL_HOT_BLOCK     410     /* 0.1 C: swelling_high_temp_block */
+#define SWELL_HOT_RECOV     390
+#define SWELL_COLD_BLOCK    150     /* swelling_low_temp_block_1st */
+#define SWELL_COLD_RECOV    200
 
 #define POLL_US         500000
 #define FG_EVERY_US     10000000ULL
@@ -128,12 +155,24 @@ typedef struct _BATT {
     ULONG          InputMa, ChargeMa;
     BOOLEAN        TempBlocked;     /* charging stopped: battery too hot / cold */
     BOOLEAN        FastTempOk;
+    BOOLEAN        InitDone;        /* Samsung charger setup written */
+    BOOLEAN        Swelling;        /* battery hot / cold: 4.10 V float voltage */
+    UCHAR          Cnfg01, Cnfg04, Dtls02;
+    ULONG          ChgOnFixes;      /* times charging had to be switched on */
+    ULONG          Recharges;
+    ULONGLONG      LastRechargeUs;
+    ULONG          FgFailRun;       /* consecutive failed gauge readings */
 
     /* OTG */
     UCHAR          LastAdc;
     BOOLEAN        AdcHandled;
     BOOLEAN        BoostOn;
     ULONG          OtgOn, OtgOff;
+    ULONG          OtgOverloads;    /* BYP_DTLS over-current seen with USB power on */
+    ULONG          OtgRestarts;
+    BOOLEAN        OtgGaveUp;       /* second overload: USB power stays off until unplugged */
+    ULONGLONG      OtgOffAtUs;      /* overload: when USB power was cut */
+    ULONGLONG      OtgRestartAtUs;  /* last automatic restart */
 
     /* Windows notification */
     ULONG          Tag;
@@ -393,18 +432,145 @@ static VOID ChargeSpeed(PBATT B)
     if (B->FastApplied || B->ExtPowerCount < 4 || (B->Status2 & 0x08)) {
         return;     /* done already, or still debouncing / detecting */
     }
+    /* stock DT input_current_limit / fast_charging_current by cable type */
     if (B->ChargeMode == 2 || type == CHGTYP_DCP) {
-        in = 1800;
+        in = 1800;                  /* MAINS */
         chg = 2100;
     } else if (type == CHGTYP_CDP || type == CHGTYP_1A) {
-        in = 1000;
+        in = 1000;                  /* USB_CDP */
         chg = 1000;
     } else {
-        return;     /* PC USB port or unknown: keep the slow default */
+        in = 460;                   /* USB (PC port) and unknown chargers */
+        chg = 520;
     }
     SaveBootCurrents(B);
     if (B->BootSaved) {
         ApplyCurrents(B, in, chg);
+    }
+}
+
+/* float voltage of a CHG_CV_PRM code (inverse of max77849_get_float_voltage_data) */
+static ULONG CvMv(UCHAR Code)
+{
+    Code &= CV_MASK;
+    if (Code <= 0x05) {
+        return 4425 + 25 * Code;
+    }
+    if (Code <= 0x1B) {
+        return 3800 + 25 * (Code - 0x06);
+    }
+    if (Code == 0x1C) {
+        return 4340;
+    }
+    return 4350 + 25 * (Code - 0x1D);
+}
+
+/* CHGPROT unlock with read-back (max77849_charger_unlock) */
+static BOOLEAN ChgUnlock(PBATT B)
+{
+    UCHAR v = 0;
+    ULONG i;
+
+    for (i = 0; i < 3; i++) {
+        if (NT_SUCCESS(ChgRead(B, CHG_CNFG_06, &v)) && (v & 0x0C) == 0x0C) {
+            return TRUE;
+        }
+        (VOID)ChgWrite(B, CHG_CNFG_06, CNFG06_UNLOCK);
+        T550SleepMs(20);
+    }
+    return NT_SUCCESS(ChgRead(B, CHG_CNFG_06, &v)) && (v & 0x0C) == 0x0C;
+}
+
+/* Once per start: the parts of max77849_charger_initialize that matter here */
+static VOID ChargerSetup(PBATT B)
+{
+    UCHAR c1 = 0, c4 = 0, c12 = 0;
+
+    if (B->InitDone) {
+        return;
+    }
+    B->InitDone = TRUE;             /* once, even if a write fails */
+    (VOID)ChgRead(B, CHG_CNFG_01, &c1);
+    (VOID)ChgRead(B, CHG_CNFG_04, &c4);
+    (VOID)ChgRead(B, CHG_CNFG_12, &c12);
+    if (!ChgUnlock(B)) {
+        T550Log(&B->Log, "charger setup: register protection did not unlock - left as it is");
+        return;
+    }
+    (VOID)ChgWrite(B, CHG_CNFG_01, CNFG01_SAMSUNG);
+    (VOID)ChgUpdate(B, CHG_CNFG_04, CV_MASK, B->Swelling ? CV_4100 : CV_4300);
+    (VOID)ChgUpdate(B, CHG_CNFG_12, CNFG12_B2SOVRC, CNFG12_B2SOVRC);
+    (VOID)ChgRead(B, CHG_CNFG_01, &B->Cnfg01);
+    (VOID)ChgRead(B, CHG_CNFG_04, &B->Cnfg04);
+    T550Log(&B->Log, "charger setup: timer/restart %02x -> %02x, float voltage %u -> %u mV, cnfg12 %02x", c1,
+            B->Cnfg01, CvMv(c4), CvMv(B->Cnfg04), c12);
+}
+
+/* Battery too warm / cold: 4.10 V float voltage (stock DT swelling values) */
+static VOID SwellingCheck(PBATT B)
+{
+    UCHAR cv;
+
+    if (B->TempValid) {
+        if (!B->Swelling && (B->TempDeci >= SWELL_HOT_BLOCK || B->TempDeci <= SWELL_COLD_BLOCK)) {
+            B->Swelling = TRUE;
+        } else if (B->Swelling && B->TempDeci <= SWELL_HOT_RECOV && B->TempDeci >= SWELL_COLD_RECOV) {
+            B->Swelling = FALSE;
+        }
+    }
+    (VOID)ChgRead(B, CHG_CNFG_01, &B->Cnfg01);
+    if (!NT_SUCCESS(ChgRead(B, CHG_CNFG_04, &B->Cnfg04)) || !B->InitDone) {
+        return;                     /* the setup writes the right value */
+    }
+    cv = B->Swelling ? CV_4100 : CV_4300;
+    if ((B->Cnfg04 & CV_MASK) != cv) {
+        (VOID)ChgWrite(B, CHG_CNFG_06, CNFG06_UNLOCK);
+        if (NT_SUCCESS(ChgUpdate(B, CHG_CNFG_04, CV_MASK, cv))) {
+            (VOID)ChgRead(B, CHG_CNFG_04, &B->Cnfg04);
+            T550Log(&B->Log, "battery at %s%d.%d C: float voltage %u mV", B->TempDeci < 0 ? "-" : "",
+                    T550_ABS(B->TempDeci) / 10, T550_ABS(B->TempDeci) % 10, CvMv(B->Cnfg04));
+        }
+    }
+}
+
+/*
+ * Charger plugged in: make sure charging is on (Android switches it off at
+ * every unplug) and start a new charge after "done" when the battery has
+ * dropped (Samsung recharge rule; the charger's own restart is off).
+ */
+static VOID ChargeControl(PBATT B, ULONGLONG Now)
+{
+    UCHAR chg = B->Dtls01 & 0x0F;
+
+    if (B->BoostOn || !B->ExtPower || (B->Cnfg00 & 0x0A) != 0) {
+        return;                     /* USB power mode, or no charger */
+    }
+    ChargerSetup(B);
+    if (B->TempBlocked) {
+        return;
+    }
+    if ((B->Cnfg00 & CNFG00_CHG_BUCK) != CNFG00_CHG_BUCK) {
+        UCHAR before = B->Cnfg00;
+
+        (VOID)ChgWrite(B, CHG_CNFG_06, CNFG06_UNLOCK);
+        if (NT_SUCCESS(ChgUpdate(B, CHG_CNFG_00, CNFG00_CHG_BUCK, CNFG00_CHG_BUCK)) &&
+            NT_SUCCESS(ChgRead(B, CHG_CNFG_00, &B->Cnfg00))) {
+            B->ChgOnFixes++;
+            T550Log(&B->Log, "charging was switched off (CNFG_00 %02x): switched on (%02x)", before, B->Cnfg00);
+        }
+        return;
+    }
+    if (chg == CHG_DTLS_DONE && B->FgOk && B->VcellMv != 0 &&
+        B->VcellMv < (B->Swelling ? RECHARGE_SWELL_MV : RECHARGE_MV) &&
+        (B->LastRechargeUs == 0 || Now - B->LastRechargeUs > 60000000ULL)) {
+        B->LastRechargeUs = Now;
+        if (NT_SUCCESS(ChgUpdate(B, CHG_CNFG_00, CNFG00_CHG, 0))) {
+            T550SleepMs(100);
+            (VOID)ChgUpdate(B, CHG_CNFG_00, CNFG00_CHG, CNFG00_CHG);
+            (VOID)ChgRead(B, CHG_CNFG_00, &B->Cnfg00);
+            B->Recharges++;
+            T550Log(&B->Log, "battery at %u mV after full charge: charging again", B->VcellMv);
+        }
     }
 }
 
@@ -471,14 +637,40 @@ static NTSTATUS SetBoost(PBATT B, BOOLEAN On)
             T550Log(&B->Log, "turning USB power off failed 0x%08x", s);
             return s;
         }
+        (VOID)ChgWrite(B, CHG_CNFG_11, CNFG11_OTG_OFF);
         B->BoostOn = FALSE;
         B->OtgOff++;
-        T550Log(&B->Log, "OTG adapter removed: USB power off");
+        T550Log(&B->Log, "USB power off");
     }
     return STATUS_SUCCESS;
 }
 
-static VOID OtgMonitor(PBATT B)
+/*
+ * USB power overloaded (BYP_DTLS bit 0, which Samsung's bypass interrupt
+ * handler treats as over current and answers by switching OTG off).  We
+ * switch it off too, then on again once after 1 s - with the device already
+ * plugged in, like at boot.  A second overload within 10 s: off until the
+ * adapter is unplugged.
+ */
+static VOID OtgOverload(PBATT B, ULONGLONG Now)
+{
+    if (!B->BoostOn || !NT_SUCCESS(ChgRead(B, CHG_DTLS_02, &B->Dtls02)) || (B->Dtls02 & 0x01) == 0) {
+        return;
+    }
+    B->OtgOverloads++;
+    T550Log(&B->Log, "USB power overloaded (BYP_DTLS %x)", B->Dtls02 & 0x0F);
+    if (!NT_SUCCESS(SetBoost(B, FALSE))) {
+        return;
+    }
+    B->OtgOffAtUs = Now;
+    if (B->OtgRestartAtUs != 0 && Now - B->OtgRestartAtUs < 10000000ULL) {
+        B->OtgGaveUp = TRUE;
+        T550Log(&B->Log, "the USB device needs more power than the tablet gives: USB power stays off "
+                "until the adapter is unplugged (use a powered hub)");
+    }
+}
+
+static VOID OtgMonitor(PBATT B, ULONGLONG Now)
 {
     UCHAR adc = B->Status1 & 0x1F;
 
@@ -487,8 +679,27 @@ static VOID OtgMonitor(PBATT B)
         B->AdcHandled = FALSE;
         return;
     }
+    if (adc != ADC_GND) {
+        B->OtgGaveUp = FALSE;       /* adapter unplugged: forget overloads */
+        B->OtgOffAtUs = 0;
+        B->OtgRestartAtUs = 0;
+    }
     if (adc == ADC_GND && !B->BoostOn) {
-        if (B->OtgMode == 0) {
+        if (B->OtgMode == 0 || B->OtgGaveUp) {
+            return;
+        }
+        if (B->OtgOffAtUs != 0) {
+            if (Now - B->OtgOffAtUs < 1000000ULL) {
+                return;             /* 1 s off after an overload */
+            }
+            B->OtgOffAtUs = 0;
+            if (NT_SUCCESS(SetBoost(B, TRUE))) {
+                B->OtgRestarts++;
+                B->OtgRestartAtUs = Now;
+                RouteMuicToUsb(B);
+                T550Log(&B->Log, "USB power on again after the overload");
+            }
+            B->AdcHandled = TRUE;
             return;
         }
         if (VbusValid(B)) {
@@ -504,6 +715,7 @@ static VOID OtgMonitor(PBATT B)
             RouteMuicToUsb(B);
         }
     } else if (adc != ADC_GND && B->BoostOn) {
+        T550Log(&B->Log, "OTG adapter removed");
         (VOID)SetBoost(B, FALSE);
     }
     B->AdcHandled = TRUE;
@@ -519,7 +731,8 @@ static ULONG PowerStateLocked(PBATT B)
 
     if (B->ExtPower) {
         st |= BATTERY_POWER_ON_LINE;
-        if (chg <= 2 && !B->TempBlocked) {
+        if (!B->TempBlocked && (B->Cnfg00 & CNFG00_CHG) &&
+            (chg <= 2 || (chg == CHG_DTLS_TOPOFF && B->Pct < 100))) {
             st |= BATTERY_CHARGING;
         }
     } else {
@@ -553,6 +766,7 @@ static VOID BattTick(PVOID Context)
             T550Log(&B->Log, "charger answering (MUIC adc %02x, input %u)", B->Status1 & 0x1F, (B->Dtls00 >> 5) & 3);
         }
         B->PmOk = TRUE;
+        ChargerSetup(B);            /* once per start, as Samsung's probe */
         B->BoostOn = ((B->Cnfg00 & CNFG00_MASK) == CNFG00_OTG_ON);
         ext = (((B->Dtls00 >> 5) & 3) == 3) && !B->BoostOn;     /* with boost on, CHGIN is our own 5 V */
         B->ExtPowerCount = ext ? B->ExtPowerCount + 1 : 0;
@@ -561,8 +775,10 @@ static VOID BattTick(PVOID Context)
             T550Log(&B->Log, "%s", ext ? "charger plugged in" : "running on battery");
             B->NextFgUs = 0;        /* refresh the gauge now */
         }
-        OtgMonitor(B);
+        OtgOverload(B, now);
+        OtgMonitor(B, now);
         TempProtect(B);
+        ChargeControl(B, now);
         ChargeSpeed(B);
     } else if (B->PmOk) {
         B->PmOk = FALSE;
@@ -574,6 +790,7 @@ static VOID BattTick(PVOID Context)
         BOOLEAN ok = FgPoll(B, (B->FgReads++ % 6) == 0);       /* capacities once a minute */
 
         if (ok) {
+            B->FgFailRun = 0;
             if (!B->FgOk) {
                 T550Log(&B->Log, "fuel gauge: %u.%u %%, %u mV, %d mA, %d.%d C, %u/%u mAh", B->RawSoc / 10,
                         B->RawSoc % 10, B->VcellMv, B->AvgCurrentMa, B->TempDeci / 10, T550_ABS(B->TempDeci % 10),
@@ -583,12 +800,16 @@ static VOID BattTick(PVOID Context)
             B->FgOk = TRUE;
             B->FgEverOk = TRUE;
             UpdatePercent(B, B->ExtPower && ((B->Dtls01 & 0x0F) == 3 || (B->Dtls01 & 0x0F) == 4));
-        } else if (B->FgOk) {
+            if (B->PmOk) {
+                SwellingCheck(B);
+            }
+        } else if (++B->FgFailRun >= 3 && B->FgOk) {
+            /* three failed readings in a row (one alone makes Windows show "no battery") */
             B->FgOk = FALSE;
             T550Log(&B->Log, "fuel gauge not answering (0x%08x)", B->Fg.LastError);
             notify = TRUE;
         }
-        B->NextFgUs = now + FG_EVERY_US;
+        B->NextFgUs = now + (ok ? FG_EVERY_US : 1000000ULL);
     }
 
     st = PowerStateLocked(B);
@@ -950,6 +1171,8 @@ static NTSTATUS BattD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
     B->PctValid = FALSE;
     B->NextFgUs = 0;
     B->LastAdc = 0xFF;
+    B->InitDone = FALSE;
+    B->FgFailRun = 0;
     BattTick(B);    /* first readings before Windows asks */
     s = T550WorkerStart(&B->Worker, POLL_US, FALSE, LOW_REALTIME_PRIORITY, BattTick, B);
     if (NT_SUCCESS(s)) {
@@ -999,8 +1222,10 @@ static VOID BattIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t 
         size_t    len;
         T550_TEXT t;
         static const char *chgNames[16] = {
-            "pre-charge", "fast charge (CC)", "fast charge (CV)", "top-off", "done", "off (5)", "timer fault",
-            "suspended", "off (no input)", "?", "off (A)", "off (B)", "?", "?", "?", "?"};
+            "pre-charge", "fast charge (CC)", "fast charge (CV)", "top-off", "done (full)", "high temperature",
+            "timer fault", "thermistor suspend", "off", "?", "charger too hot", "watchdog expired", "?", "?",
+            "?", "?"};
+        static const char *inNames[4] = { "none", "too low", "over voltage", "valid" };
 
         s = WdfRequestRetrieveOutputBuffer(Request, 256, (PVOID *)&buf, &len);
         if (NT_SUCCESS(s)) {
@@ -1010,20 +1235,28 @@ static VOID BattIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t 
             T550Text(&t, "Battery        : %u %% shown (gauge %u.%u %%, voltage-based %u.%u %%, full = %u.%u %%)\r\n",
                      B->Pct, B->RawSoc / 10, B->RawSoc % 10, B->VfSoc / 10, B->VfSoc % 10, B->ScaleMax / 10,
                      B->ScaleMax % 10);
-            T550Text(&t, "               : %u mV, %d mA now, %d mA average, %d.%d C%s\r\n", B->VcellMv,
-                     B->CurrentMa, B->AvgCurrentMa, B->TempDeci / 10, T550_ABS(B->TempDeci % 10),
-                     B->TempValid ? "" : " (no reading)");
+            T550Text(&t, "Cell           : %u mV, %d mA now, %d mA average, %s%d.%d C%s\r\n", B->VcellMv,
+                     B->CurrentMa, B->AvgCurrentMa, B->TempDeci < 0 ? "-" : "", T550_ABS(B->TempDeci) / 10,
+                     T550_ABS(B->TempDeci) % 10, B->TempValid ? "" : " (no reading)");
             T550Text(&t, "Capacity       : %u mAh full, %u mAh design, %u cycles, gauge %s\r\n", B->FullMah,
                      B->DesignMah, B->Cycles, B->FgOk ? "OK" : "NOT answering");
             T550Text(&t, "Charger        : %s, %s, input type %u, %u / %u mA%s%s\r\n",
                      B->PmOk ? "OK" : "NOT answering", B->ExtPower ? "plugged in" : "on battery", B->Status2 & 7,
                      B->InputMa, B->ChargeMa, B->FastApplied ? " (fast)" : "",
                      B->TempBlocked ? ", STOPPED (battery temperature)" : "");
-            T550Text(&t, "Charge state   : %s (dtls %02x %02x, cnfg00 %02x)\r\n", chgNames[B->Dtls01 & 0x0F],
-                     B->Dtls00, B->Dtls01, B->Cnfg00);
+            T550Text(&t, "Charge state   : %s, input %s, charging %s, float %u mV%s\r\n", chgNames[B->Dtls01 & 0x0F],
+                     inNames[(B->Dtls00 >> 5) & 3],
+                     (B->Cnfg00 & CNFG00_CHG) ? "allowed" : (B->ExtPower ? "SWITCHED OFF" : "off (no charger)"),
+                     CvMv(B->Cnfg04), B->Swelling ? " (battery warm/cold)" : "");
+            T550Text(&t, "Registers      : dtls %02x %02x %02x, cnfg00 %02x, cnfg01 %02x, cnfg04 %02x; switched on %u x, "
+                     "recharged %u x\r\n", B->Dtls00, B->Dtls01, B->Dtls02, B->Cnfg00, B->Cnfg01, B->Cnfg04,
+                     B->ChgOnFixes, B->Recharges);
             T550Text(&t, "USB-OTG power  : %s, adapter %s, %u on / %u off, mode %s\r\n", B->BoostOn ? "ON" : "off",
                      ((B->Status1 & 0x1F) == ADC_GND) ? "plugged in" : "not plugged in", B->OtgOn, B->OtgOff,
                      B->OtgMode ? "automatic" : "never");
+            T550Text(&t, "USB overloads  : %u (restarted %u x)%s, MUIC adc %02x, charger type %u\r\n", B->OtgOverloads,
+                     B->OtgRestarts, B->OtgGaveUp ? ", USB POWER OFF: device needs too much power" : "",
+                     B->Status1 & 0x1F, B->Status2 & 7);
             T550Text(&t, "Fast charging  : %s; I2C errors gauge %u / charger %u; %u notifications\r\n",
                      B->ChargeMode == 0 ? "off" : B->ChargeMode == 1 ? "by charger type" : "always", B->Fg.Errors,
                      B->Pm.Errors, B->Notifies);

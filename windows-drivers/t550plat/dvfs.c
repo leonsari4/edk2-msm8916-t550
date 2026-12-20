@@ -802,7 +802,7 @@ VOID DvfsStatus(PPLAT P, T550_TEXT *T)
     T550Text(T, "CPU clock      : %u MHz (table %u kHz)\r\n",
              P->HwOk ? CfgToKhz(P, T550Rd(&P->Apcs, APCS_CFG_RCGR)) / 1000 : 0, g_Freq[P->CurIdx].Khz);
     T550Text(T, "CPU voltage    : %u mV (set %u mV), mem-acc %03x\r\n", DvfsReadApcUv(P) / 1000,
-             P->CurApcUv / 1000, T550Rd(&P->MemAcc, 0) & MEMACC_MASK);
+             P->CurApcUv / 1000, P->MemAcc.Va != NULL ? (T550Rd(&P->MemAcc, 0) & MEMACC_MASK) : 0);
     T550Text(T, "CX / MX        : %u / %u mV (votes %u / %u, floors %u / %u)\r\n",
              PmicSmpsUv(&P->S1, NULL) / 1000, PmicLdoUv(&P->L3, NULL) / 1000,
              P->CxVote, P->MxVote, P->CxFloor, P->MxFloor);
@@ -815,8 +815,10 @@ VOID DvfsStatus(PPLAT P, T550_TEXT *T)
              P->FuseSteps[1], P->FuseSteps[2], P->FuseSteps[3]);
     T550Text(T, "Boot state     : %u MHz, %u mV, CX %u mV, MX %u mV\r\n", P->BootKhz / 1000,
              P->BootApcUv / 1000, P->BootCxUv / 1000, P->BootMxUv / 1000);
-    T550Text(T, "RPM            : %s, requests %u, acks %u, errors %u, last ack %u us%s%s\r\n",
-             P->Rpm.Ready ? "open" : "closed", P->Rpm.Requests, P->Rpm.Acks, P->Rpm.Errors,
+    T550Text(T, "RPM            : %s%s, requests %u, acks %u, errors %u, last ack %u us%s%s\r\n",
+             P->Rpm.Ready ? "open" : "closed",
+             P->Rpm.Ready ? (P->Rpm.InfoExt != 0 ? " (channel in RPM message RAM)" : " (channel in SMEM)") : "",
+             P->Rpm.Requests, P->Rpm.Acks, P->Rpm.Errors,
              P->Rpm.LastAckUs, P->Rpm.LastError[0] ? ", last error: " : "", P->Rpm.LastError);
     T550Text(T, "Sensor rail    : L17 2.85 V %s (needed by the rotation sensor)\r\n",
              P->SensorRailOk ? "switched on" : "NOT switched on");

@@ -17,8 +17,12 @@
 #define T550_SCREEN_ON_EVENT    L"\\BaseNamedObjects\\T550ScreenOn"
 
 /* HID usages */
+#define HID_KBD_LEFT_ALT_BIT    0x04    /* modifier byte bit for Left Alt */
 #define HID_KBD_LEFT_GUI_BIT    0x08    /* modifier byte bit for Left GUI (Windows key) */
+#define HID_KBD_ESCAPE          0x29
+#define HID_KBD_BACKSPACE       0x2A
 #define HID_KBD_TAB             0x2B
+#define HID_KBD_LEFT_ARROW      0x50
 #define HID_KBD_L               0x0F
 #define HID_CONS_VOL_UP         0x00E9
 #define HID_CONS_VOL_DOWN       0x00EA

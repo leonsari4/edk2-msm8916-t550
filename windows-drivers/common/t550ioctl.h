@@ -47,6 +47,15 @@ typedef struct _T550_SET_VALUE {
 #define T550_KEY_BATT_OTG        20 /* 0 = never power USB devices, 1 = automatic */
 #define T550_KEY_BATT_CHARGE     21 /* 0 = leave the charger as it is (slow), 1 = by charger type, 2 = always fast */
 
+/* Keys for the touchscreen driver (t550touch) */
+#define T550_KEY_TOUCH_BACKKEY   40 /* what the Back touch key sends, T550_BACKKEY_* */
+#define T550_BACKKEY_BACKSPACE   0  /* Backspace (the long left arrow key) - default */
+#define T550_BACKKEY_ALT_LEFT    1  /* Alt + Left arrow: "back" in Explorer, browsers, Settings */
+#define T550_BACKKEY_BROWSER     2  /* consumer AC Back (browser back key) */
+#define T550_BACKKEY_ESCAPE      3  /* Escape */
+#define T550_BACKKEY_NONE        4  /* nothing */
+#define T550_BACKKEY_MAX         4
+
 /* Keys for the accelerometer driver (t550accel) */
 #define T550_KEY_ACCEL_MOUNT     30 /* 0..7: axis mapping variant (see t550info) */
 
