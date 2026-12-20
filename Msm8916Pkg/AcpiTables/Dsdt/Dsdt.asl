@@ -1,4 +1,4 @@
-DefinitionBlock("DSDT.AML", "DSDT", 0x02, "QCOMM ", "MSM8916 ", 8)
+DefinitionBlock("DSDT.AML", "DSDT", 0x02, "QCOMM ", "MSM8916 ", 9)
 {
 	/* CPU */
 	Scope(\_SB_)
@@ -288,6 +288,17 @@ DefinitionBlock("DSDT.AML", "DSDT", 0x02, "QCOMM ", "MSM8916 ", 8)
 			Name (_HID, "T550000F")
 			Name (_UID, Zero)
 			Name (_STR, Unicode ("SM-T550 video decoder (Venus)"))
+			Method (_STA, 0, NotSerialized)
+			{
+				Return (T5ST ())
+			}
+		}
+
+		Device (PEP0)	// t550pep: reports the CPU speed to Windows
+		{
+			Name (_HID, "T5500011")
+			Name (_UID, Zero)
+			Name (_STR, Unicode ("SM-T550 processor power plug-in"))
 			Method (_STA, 0, NotSerialized)
 			{
 				Return (T5ST ())
