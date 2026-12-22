@@ -1,5 +1,5 @@
 ## @file
-#  Real time clock on the PM8916 RTC, readable and settable by the OS.
+#  Real time clock on the PM8916 RTC, readable and settable where the chip allows it.
 ##
 
 [Defines]
@@ -19,6 +19,7 @@
 
 [LibraryClasses]
   BaseLib
+  BaseMemoryLib
   DebugLib
   DxeServicesTableLib
   IoLib
@@ -29,3 +30,6 @@
 
 [Guids]
   gEfiEventVirtualAddressChangeGuid
+
+[Protocols]
+  gEfiSimpleFileSystemProtocolGuid

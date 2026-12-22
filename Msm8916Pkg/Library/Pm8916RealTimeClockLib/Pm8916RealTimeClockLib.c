@@ -11,6 +11,12 @@
   lets it count and keeps an offset of its own): GetTime() then reports
   2019-01-01 plus the counter, so that an OS takes its own, later time.
 
+  On the SM-T550 the RTC belongs to another processor (owner EE2): it can be
+  read but not set.  The date then comes from a small file on the boot (EFI
+  system) partition, \EFI\T550\clock.bin.  It holds the difference between the
+  date and the counter and is written by the T550 service in Windows; this
+  driver only reads it, as soon as a file system appears.
+
   Registers: Linux drivers/rtc/rtc-pm8xxx.c (pm8941) and the vendor qpnp-rtc.c.
 **/
 
@@ -18,6 +24,7 @@
 
 #include <Guid/EventGroup.h>
 #include <Library/BaseLib.h>
+#include <Library/BaseMemoryLib.h>
 #include <Library/DebugLib.h>
 #include <Library/DxeServicesTableLib.h>
 #include <Library/IoLib.h>
@@ -26,6 +33,7 @@
 #include <Library/TimerLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiRuntimeLib.h>
+#include <Protocol/SimpleFileSystem.h>
 
 #define SPMI_APID_MAP(n)     (0x0200F800 + 4 * (n))
 #define SPMI_APID_OWNER(n)   (0x0200A700 + 4 * (n))
@@ -48,10 +56,28 @@
 
 #define EPOCH_2019           1546300800U
 #define EPOCH_2020           1577836800U
+#define EPOCH_2100           4102444800U
+
+/* the same layout as T550_CLOCK_FILE in the Windows drivers' tools/t550info.c, little endian */
+#define CLOCK_FILE           L"\\EFI\\T550\\clock.bin"
+#define CLOCK_MAGIC          "T550CLK1"
+typedef struct {
+  CHAR8     Magic[8];
+  UINT32    Size;               /* of the whole structure */
+  UINT32    Chip;               /* the counter when the file was written */
+  INT64     Diff;               /* seconds since 1970 (Windows: local time) minus the counter */
+  UINT32    Reserved;
+  UINT32    Crc;                /* CRC-32 of everything before it */
+} CLOCK_RECORD;
 
 STATIC UINTN      mRead;                /* channel pages; 0 = no RTC */
 STATIC UINTN      mWrite;
 STATIC EFI_EVENT  mVirtualEvent;
+STATIC EFI_EVENT  mFileEvent;
+STATIC VOID       *mFileReg;
+STATIC BOOLEAN    mHaveDiff;            /* a valid clock file was found */
+STATIC UINT32     mDiffChip;
+STATIC INT64      mDiff;
 
 STATIC
 EFI_STATUS
@@ -174,6 +200,90 @@ ReadCounter (
   return EFI_DEVICE_ERROR;
 }
 
+/** Takes over the difference if the record is sound and fits the counter. **/
+STATIC
+BOOLEAN
+UseRecord (
+  IN CLOCK_RECORD  *Rec,
+  IN UINT32        Now
+  )
+{
+  UINT32  Crc = 0;
+  INT64   Date;
+
+  if ((CompareMem (Rec->Magic, CLOCK_MAGIC, sizeof (Rec->Magic)) != 0) ||
+      (Rec->Size != sizeof (*Rec)) ||
+      EFI_ERROR (gBS->CalculateCrc32 (Rec, OFFSET_OF (CLOCK_RECORD, Crc), &Crc)) ||
+      (Crc != Rec->Crc))
+  {
+    return FALSE;
+  }
+  /* a counter below the saved one has started again (battery was empty): the difference is worthless */
+  if (Rec->Chip > Now) {
+    return FALSE;
+  }
+  if ((Rec->Diff <= 0) || (Rec->Diff >= (INT64)EPOCH_2100)) {
+    return FALSE;
+  }
+  Date = Rec->Diff + (INT64)Now;
+  if ((Date < (INT64)EPOCH_2020) || (Date >= (INT64)EPOCH_2100)) {
+    return FALSE;
+  }
+  if (mHaveDiff && (Rec->Chip <= mDiffChip)) {  /* several disks with a file: the newest counts */
+    return FALSE;
+  }
+  mDiff     = Rec->Diff;
+  mDiffChip = Rec->Chip;
+  mHaveDiff = TRUE;
+  return TRUE;
+}
+
+/** Called at TPL_CALLBACK for every new file system. **/
+STATIC
+VOID
+EFIAPI
+FileSystemArrived (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  EFI_STATUS                       Status;
+  EFI_HANDLE                       Handle;
+  UINTN                            Size;
+  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Fs;
+  EFI_FILE_PROTOCOL                *Root;
+  EFI_FILE_PROTOCOL                *File;
+  CLOCK_RECORD                     Rec;
+  UINT32                           Now;
+
+  for ( ; ; ) {
+    Size   = sizeof (Handle);
+    Status = gBS->LocateHandle (ByRegisterNotify, NULL, mFileReg, &Size, &Handle);
+    if (EFI_ERROR (Status)) {
+      return;                                   /* no further new one */
+    }
+    if (EFI_ERROR (gBS->HandleProtocol (Handle, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs)) ||
+        EFI_ERROR (Fs->OpenVolume (Fs, &Root)))
+    {
+      continue;
+    }
+    if (!EFI_ERROR (Root->Open (Root, &File, CLOCK_FILE, EFI_FILE_MODE_READ, 0))) {
+      ZeroMem (&Rec, sizeof (Rec));
+      Size   = sizeof (Rec);
+      Status = File->Read (File, &Size, &Rec);
+      File->Close (File);
+      if (!EFI_ERROR (Status) && (Size == sizeof (Rec)) && !EFI_ERROR (ReadCounter (&Now)) &&
+          UseRecord (&Rec, Now))
+      {
+        DEBUG ((DEBUG_ERROR, "RTC: date from the clock file\n"));
+      } else {
+        DEBUG ((DEBUG_ERROR, "RTC: clock file not used\n"));
+      }
+    }
+    Root->Close (Root);
+  }
+}
+
 EFI_STATUS
 EFIAPI
 LibGetTime (
@@ -189,6 +299,8 @@ LibGetTime (
   if (EFI_ERROR (ReadCounter (&Seconds))) {
     /* no RTC: time since switch-on, enough for relative time (Windows Boot Manager) */
     Seconds = (UINT32)(GetTimeInNanoSecond (GetPerformanceCounter ()) / 1000000000ULL);
+  } else if (mHaveDiff && (Seconds < EPOCH_2020)) {
+    Seconds = (UINT32)(mDiff + (INT64)Seconds);
   }
   if (Seconds < EPOCH_2020) {
     Seconds = EPOCH_2019 + (Seconds % (EPOCH_2020 - EPOCH_2019));
@@ -376,6 +488,16 @@ LibRtcInitialize (
     mWrite = 0;
     DEBUG ((DEBUG_ERROR, "RTC: no address change event: %r\n", Status));
     return EFI_SUCCESS;
+  }
+
+  if (mWrite == 0) {                            /* the date cannot be kept in the chip: look for the file */
+    Status = gBS->CreateEvent (EVT_NOTIFY_SIGNAL, TPL_CALLBACK, FileSystemArrived, NULL, &mFileEvent);
+    if (!EFI_ERROR (Status)) {
+      Status = gBS->RegisterProtocolNotify (&gEfiSimpleFileSystemProtocolGuid, mFileEvent, &mFileReg);
+    }
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR, "RTC: no notice of file systems: %r\n", Status));
+    }
   }
 
   if (!EFI_ERROR (ReadReg (RTC_CTL, &Ctl)) && !EFI_ERROR (ReadCounter (&Seconds))) {
