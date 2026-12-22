@@ -1,4 +1,4 @@
-DefinitionBlock("DSDT.AML", "DSDT", 0x02, "QCOMM ", "MSM8916 ", 9)
+DefinitionBlock("DSDT.AML", "DSDT", 0x02, "QCOMM ", "MSM8916 ", 10)
 {
 	/* CPU */
 	Scope(\_SB_)
@@ -156,6 +156,11 @@ DefinitionBlock("DSDT.AML", "DSDT", 0x02, "QCOMM ", "MSM8916 ", 9)
 			{
 				Memory32Fixed (ReadWrite, 0x01A00000, 0x00100000)
 				Memory32Fixed (ReadWrite, 0x01C00000, 0x00020000)
+				// GPU interrupt (GIC SPI 33): Windows needs one to schedule GPU work
+				Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive, ,, )
+				{
+					65,
+				}
 			})
 			Method (_STA, 0, NotSerialized)
 			{
